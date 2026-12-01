@@ -47,10 +47,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Enforce semver version
-        run: |
-          echo "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$' \
-            || { echo "version $VERSION is not semver (X.Y.Z)"; exit 1; }
+      - name: Enforce stable or RC semver version
+        run: hack/release-version.sh validate "$VERSION"
 
       - name: Go module path consistent with major version
         run: |
@@ -91,14 +89,9 @@ jobs:
       - name: Image tags
         id: meta
         run: |
-          TAGS="${IMAGE}:${TAG}"
-          # :latest only for stable releases, never pre-releases.
-          if [[ "$TAG" != *-* ]]; then
-            TAGS="${TAGS}"$'\n'"${IMAGE}:latest"
-          fi
           {
             echo "tags<<EOF"
-            echo "$TAGS"
+            hack/release-version.sh agent-tags "$IMAGE" "${TAG#v}"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
       - name: Build and push (multi-arch)
@@ -153,6 +146,8 @@ jobs:
     needs: [release, verify, image]
     if: needs.release.outputs.released == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      chart-digest: ${{ steps.chart.outputs.digest }}
     env:
       TAG: ${{ needs.release.outputs.tag_name }}
     steps:
@@ -173,13 +168,39 @@ jobs:
           sed -i "s|ghcr.io/7k-inari/inari-agent:latest|${IMAGE}:${TAG}|" dist/install.yaml
           hack/check-footprint.sh --manifest dist/install.yaml
       - name: Package and push Helm chart (OCI)
+        id: chart
         run: |
           sed -i "s/^version:.*/version: ${TAG#v}/" charts/inari-agent/Chart.yaml
           sed -i "s/^appVersion:.*/appVersion: \"${TAG}\"/" charts/inari-agent/Chart.yaml
           helm package charts/inari-agent -d dist
           helm registry login ghcr.io -u ${{ github.actor }} -p ${{ secrets.GITHUB_TOKEN }}
-          helm push dist/inari-agent-${TAG#v}.tgz "$CHART_OCI"
+          out="$(helm push dist/inari-agent-${TAG#v}.tgz "$CHART_OCI" 2>&1)"
+          echo "$out"
+          digest="$(echo "$out" | grep -oE 'sha256:[a-f0-9]{64}' | tail -1)"
+          test -n "$digest" || { echo "Helm did not return a chart digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Attach install manifest to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$TAG" dist/install.yaml --clobber
+
+  metadata:
+    needs: [release, image, manifests, provenance]
+    if: needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Write immutable release artifact manifest
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+          CHART_DIGEST: ${{ needs.manifests.outputs.chart-digest }}
+        run: |
+          hack/release-version.sh manifest "$VERSION" "$SOURCE_SHA" \
+            "image=$IMAGE_DIGEST" "chart=$CHART_DIGEST" > release-artifacts.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-artifacts-${{ needs.release.outputs.version }}
+          path: release-artifacts.json
+          if-no-files-found: error

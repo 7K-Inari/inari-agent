@@ -3,6 +3,9 @@
     ".": {
       "release-type": "go",
       "changelog-path": "CHANGELOG.md",
+      "versioning": "prerelease",
+      "prerelease-type": "rc.1",
+      "prerelease": false,
       "bump-minor-pre-major": true
     }
   }
