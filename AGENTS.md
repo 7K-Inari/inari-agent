@@ -18,7 +18,7 @@ Stack: Go, controller-runtime / kubebuilder
 
 ## Conventions
 - Conventional Commits; SemVer releases; container images/artifacts cosign-signed (once CI exists).
-- Releases are automated via release-please in PR-only mode (see docs/release.md): `release-please.yml` opens/updates the Release PR on push to main (version bump + CHANGELOG.md, nothing else) → maintainer merges → `release.yml` creates tag `vX.Y.Z` + GitHub Release and runs publish (GHCR image + cosign/SBOM/SLSA, install manifest, Helm chart OCI). Never hand-create tags/Releases or edit the manifest. Edge releases live in `edge.yml`: every merge to main tags the image `<pending>-<shortsha>` (plus `:edge`/`:edge-<sha>`) and cuts a GitHub prerelease (skipped on release merges; pending version via `scripts/resolve-edge-version.sh`).
+- Releases are automated via release-please v5.0.0 / release-please 17.6.0 in manifest PR-only mode (see docs/release.md): `release-please.yml` opens/updates the Release PR → maintainer merges → sole `release.yml` detector creates tag/GitHub Release and publishes GHCR image + cosign/SBOM/SLSA, install manifest, Helm chart OCI, and source/digest metadata. Stable and `X.Y.Z-rc.N` channels share that gate; RC images retain the `v` prefix, charts stay unprefixed, and neither moves `latest`. Enable RCs only by changing package `prerelease` to true; never hand-create tags/Releases, edit the manifest, or set production `agent.recommended` to an RC. Edge releases remain in `edge.yml` and are not bundle E2E inputs.
 - Write tests for new behavior; keep changes minimal and focused.
 - Canonical architecture & development plan: https://github.com/7K-Inari/inari-docs/blob/main/docs/architecture/inari-platform-plan.md (section references below point into it).
 

@@ -21,16 +21,15 @@ flowchart LR
 ```
 
 1. **Propose** — `.github/workflows/release-please.yml` runs on every push to `main`
-   (`googleapis/release-please-action@v4`, `skip-github-release: true`). It ONLY opens or
+   (`googleapis/release-please-action` v5.0.0 / release-please 17.6.0, `skip-github-release: true`). It ONLY opens or
    updates the Release PR: version bump in `.release-please-manifest.json` and a
    `CHANGELOG.md` diff. It never creates tags or GitHub Releases and never triggers publish.
 2. **Human gate** — a maintainer reviews and manually merges the Release PR. The normal CI
    (`ci.yaml`: lint, test, footprint-guard, kind-e2e) runs on the PR via the `pull_request`
    trigger and must be a required check.
-3. **Execute** — `.github/workflows/release.yml` runs on push to `main`. Its `detect` job
-   proceeds only when the head commit matches `^chore(\(main\))?: release` **or**
-   `.release-please-manifest.json` changed in the push. It then reads the version from the
-   manifest, verifies (semver, go module path vs major version, lint/test/footprint), creates
+3. **Execute** — `.github/workflows/release.yml` is the sole release-please detector on
+   push to `main` (`skip-github-pull-request: true`). It detects the merged Release PR,
+   verifies (strict stable/RC semver, go module path vs major version, lint/test/footprint), creates
    and pushes tag `vX.Y.Z`, creates the GitHub Release with the changelog section as body, and
    runs the publish jobs:
    - `image` — multi-arch build/push to `ghcr.io/7k-inari/inari-agent:vX.Y.Z` (`:latest` only
@@ -39,8 +38,10 @@ flowchart LR
    - `manifests` — renders `dist/install.yaml` pinned to the release image (footprint-checked),
      packages and pushes the Helm chart to `oci://ghcr.io/7k-inari/charts`, and attaches
      `install.yaml` to the GitHub Release.
+   - `metadata` — after publish/provenance succeeds, uploads canonical source SHA and
+     image/chart digest metadata for immutable bundle candidate resolution.
 
-Per-commit edge images (`edge-<sha>`) stay in `ci.yaml` and are unaffected by releases.
+Per-commit edge images (`edge-<sha>`) stay in `.github/workflows/edge.yml` and are unaffected by releases.
 
 ## Why publish jobs live in release.yml
 
@@ -60,6 +61,9 @@ publish targets, extract them into reusable workflows invoked via `workflow_call
     ".": {
       "release-type": "go",
       "changelog-path": "CHANGELOG.md",
+      "versioning": "prerelease",
+      "prerelease-type": "rc.1",
+      "prerelease": false,
       "bump-minor-pre-major": true
     }
   }
@@ -72,6 +76,8 @@ publish targets, extract them into reusable workflows invoked via `workflow_call
   `feat!:` → major per standard SemVer).
 - The Helm chart's `Chart.yaml` is NOT managed by release-please; the `manifests` job pins
   `version`/`appVersion` at publish time, so the in-repo chart stays at its seed version.
+- `versioning: prerelease` + `prerelease-type: rc.1` enables release-please-native RC
+  numbering when `prerelease` is deliberately switched to `true`. Stable default is `false`.
 
 ### `.release-please-manifest.json`
 
@@ -96,6 +102,25 @@ subject.
   job in `release.yml`.
 - Never create or push tags by hand. Never cut a GitHub Release by hand. The tag and Release
   come only from `release.yml`.
+
+## Release candidates
+
+An RC uses `X.Y.Z-rc.N`, with N starting at 1. Open a normal PR that changes only
+`prerelease` to `true`; release-please then proposes the RC Release PR. Subsequent fixes in
+the same window produce `rc.2`, `rc.3`, and so on. Merging an RC Release PR is still the
+human gate and `release.yml` remains the only detector.
+
+RC publication retains the same verify, cosign, SBOM, SLSA, install-manifest, and chart jobs
+as stable. The image is only `ghcr.io/7k-inari/inari-agent:vX.Y.Z-rc.N`; the chart is only
+`X.Y.Z-rc.N`. `latest` never moves. The `metadata` job uploads
+`release-artifacts-<version>` with the source tag/full commit and image/chart digests for
+the bundle's reviewed candidate lock. Do not change the production `agent.recommended` pin
+to an RC.
+
+Promotion is a later stable cycle: set `prerelease: false` and use the ordinary stable
+Release PR. Never retag an RC or merge a stable release as part of an RC rehearsal. See
+[`inari-release-bundle/docs/release.md`](https://github.com/7K-Inari/inari-release-bundle/blob/main/docs/release.md)
+for the component-first bundle sequence.
 
 ## Prerequisites
 
