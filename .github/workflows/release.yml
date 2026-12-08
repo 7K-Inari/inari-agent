@@ -142,6 +142,10 @@ jobs:
       # env context is unavailable in reusable-workflow `with:` — hardcode.
       image: ghcr.io/7k-inari/inari-agent
       digest: ${{ needs.image.outputs.digest }}
+      # The workflow is pinned by SHA; the default download path requires a tag
+      # ref and otherwise leaves the builder binary absent. Compile the pinned
+      # source instead.
+      compile-generator: true
       # Private repo: opt out of the public transparency log (generator halts otherwise).
       private-repository: true
       # ghcr requires registry auth for the cosign provenance attestation.

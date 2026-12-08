@@ -1,0 +1,29 @@
+name: repair-provenance
+
+# Attest an already-published image whose SLSA provenance job failed. This path
+# never builds, tags, or pushes the image again.
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Existing image index digest (sha256:...)"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  id-token: write
+  packages: write
+
+jobs:
+  provenance:
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a # v2.1.0
+    with:
+      image: ghcr.io/7k-inari/inari-agent
+      digest: ${{ inputs.digest }}
+      # A SHA-pinned reusable workflow cannot use the tag-only binary download.
+      compile-generator: true
+      private-repository: true
+      registry-username: ${{ github.actor }}
+    secrets:
+      registry-password: ${{ secrets.GITHUB_TOKEN }}
