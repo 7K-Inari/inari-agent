@@ -34,6 +34,7 @@ jobs:
           echo "KUBEBUILDER_ASSETS=$ASSETS" >> "$GITHUB_ENV"
       - run: go test ./... -coverprofile cover.out
       - run: hack/check-footprint_test.sh
+      - run: hack/check-release-workflow_test.sh
 
   build:
     runs-on: ubuntu-latest
