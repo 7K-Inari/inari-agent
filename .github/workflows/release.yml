@@ -29,7 +29,7 @@ jobs:
       version: ${{ steps.rp.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
         id: rp
         with:
           config-file: release-please-config.json
@@ -66,7 +66,7 @@ jobs:
 
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
-          version: v2.15.0
+          version: v2.16.0
 
       - run: go test ./... -coverprofile cover.out
       - run: hack/check-footprint_test.sh
