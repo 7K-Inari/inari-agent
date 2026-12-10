@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.1](https://github.com/7K-Inari/inari-agent/compare/v0.7.0...v0.7.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** add provenance-only repair path ([227c292](https://github.com/7K-Inari/inari-agent/commit/227c2928437cb1959e99e55f01f75f6b4658a027))
+* **release:** compile SHA-pinned SLSA generator ([528c94c](https://github.com/7K-Inari/inari-agent/commit/528c94ca054b7c5f75a7548c27b11e69e3120f7d))
+* **release:** repair SHA-pinned SLSA provenance ([97480c5](https://github.com/7K-Inari/inari-agent/commit/97480c5da023709271f4757e94102d17918b2c45))
+
 ## [0.7.0](https://github.com/7K-Inari/inari-agent/compare/v0.6.0...v0.7.0) (2026-11-25)
 
 
