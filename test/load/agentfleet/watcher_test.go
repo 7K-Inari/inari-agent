@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/7K-Inari/inari-agent/internal/capability"
+	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 )
 
 func TestSyntheticWatcherUsesRealAggregatorForIncrementalAndFullSync(t *testing.T) {

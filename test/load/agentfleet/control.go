@@ -15,9 +15,15 @@ type FleetControl interface {
 	Summaries() []AgentSummary
 }
 
+type ShapeProvider func() (CapturedShape, ShapeSummary, error)
+
 // ControlHandler exposes health without auth and all data/actions with a
 // run-scoped bearer token.
 func ControlHandler(token string, fleet FleetControl) http.Handler {
+	return ControlHandlerWithShape(token, fleet, nil)
+}
+
+func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvider) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -36,6 +42,22 @@ func ControlHandler(token string, fleet FleetControl) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"agents": fleet.Summaries()})
+	})
+	mux.HandleFunc("/shape", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !authorized(w, r) {
+			return
+		}
+		if shape == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		raw, summary, err := shape()
+		if err != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"shape": raw, "summary": summary})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !authorized(w, r) {

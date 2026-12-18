@@ -126,6 +126,7 @@ type ObservedClient struct {
 	client      stream.Client
 	observation *Observation
 	onConnected func(bool)
+	onSend      func(*agentv1.Event)
 }
 
 func (c *ObservedClient) Run(ctx context.Context) error {
@@ -142,6 +143,9 @@ func (c *ObservedClient) Events() <-chan *agentv1.Event { return c.client.Events
 func (c *ObservedClient) Send(ctx context.Context, ev *agentv1.Event) error {
 	err := c.client.Send(ctx, ev)
 	c.observation.recordSend(ev, proto.Size(ev), err)
+	if c.onSend != nil {
+		c.onSend(ev)
+	}
 	return err
 }
 func (c *ObservedClient) SetOnConnectedChange(cb func(bool)) {

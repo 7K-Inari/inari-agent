@@ -19,6 +19,24 @@ func (f *fakeControl) Summaries() []AgentSummary {
 	return []AgentSummary{{ClusterID: "cluster-1", Messages: map[string]int64{"status": 2}}}
 }
 
+func TestShapeEndpointRequiresAuthAndReturnsProvenance(t *testing.T) {
+	handler := ControlHandlerWithShape("run-control-token", &fakeControl{}, func() (CapturedShape, ShapeSummary, error) {
+		return CapturedShape{Source: "real-agent", SHA256: "abc"}, ShapeSummary{Source: "real-agent", Messages: 1}, nil
+	})
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/shape", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized shape status = %d", unauthorized.Code)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/shape", nil)
+	req.Header.Set("Authorization", "Bearer run-control-token")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "real-agent") {
+		t.Fatalf("shape response = %d %s", resp.Code, resp.Body.String())
+	}
+}
+
 func TestControlAuthAndBoundedReconnect(t *testing.T) {
 	controller := &fakeControl{}
 	handler := ControlHandler("run-control-token", controller)
