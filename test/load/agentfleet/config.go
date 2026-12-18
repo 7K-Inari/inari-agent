@@ -69,13 +69,15 @@ type AgentSpec struct {
 
 // Dataset is shared by the server generator and agent simulator.
 type Dataset struct {
-	SchemaVersion  string      `json:"schemaVersion"`
-	RunID          string      `json:"runId"`
-	ShapeSHA256    string      `json:"shapeSha256"`
-	ShapeSource    string      `json:"shapeSource"`
-	CapturedAt     time.Time   `json:"capturedAt"`
-	CommandTimeout string      `json:"commandTimeout,omitempty"`
-	Agents         []AgentSpec `json:"agents"`
+	SchemaVersion             string      `json:"schemaVersion"`
+	RunID                     string      `json:"runId"`
+	ShapeSHA256               string      `json:"shapeSha256"`
+	ShapeSource               string      `json:"shapeSource"`
+	CapturedAt                time.Time   `json:"capturedAt"`
+	CommandTimeout            string      `json:"commandTimeout,omitempty"`
+	CapabilityIntervalSeconds float64     `json:"capabilityIntervalSeconds,omitempty"`
+	StatusIntervalSeconds     float64     `json:"statusIntervalSeconds,omitempty"`
+	Agents                    []AgentSpec `json:"agents"`
 }
 
 // Identity is mounted separately from Dataset because ClientSecret is sensitive.
@@ -135,6 +137,9 @@ func ValidateDataset(d *Dataset, live bool) error {
 		}
 		if len(d.Agents) != LiveAgentCount {
 			return fmt.Errorf("agentfleet: live dataset has %d agents, want 100", len(d.Agents))
+		}
+		if d.CapabilityIntervalSeconds <= 0 || d.StatusIntervalSeconds <= 0 {
+			return errors.New("agentfleet: measured capability/status intervals are required")
 		}
 	}
 

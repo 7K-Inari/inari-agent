@@ -52,8 +52,9 @@ func runFleetCLI(ctx context.Context, args []string) error {
 		return err
 	}
 	fleet, err := NewFleet(shard, RuntimeOptions{
-		CapabilityInterval: opts.CapabilityInterval, StatusInterval: opts.StatusInterval,
-		ApplyLatency: opts.ApplyLatency, SendTimeout: opts.SendTimeout,
+		CapabilityInterval: time.Duration(dataset.CapabilityIntervalSeconds * float64(time.Second)),
+		StatusInterval:     time.Duration(dataset.StatusIntervalSeconds * float64(time.Second)),
+		ApplyLatency:       opts.ApplyLatency, SendTimeout: opts.SendTimeout,
 	})
 	if err != nil {
 		return err

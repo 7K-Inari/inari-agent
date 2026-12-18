@@ -9,11 +9,13 @@ import (
 
 func validDataset() *Dataset {
 	d := &Dataset{
-		SchemaVersion: "v1",
-		RunID:         "e2e-run-load",
-		ShapeSHA256:   strings.Repeat("a", 64),
-		ShapeSource:   "real-agent",
-		CapturedAt:    time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		SchemaVersion:             "v1",
+		RunID:                     "e2e-run-load",
+		ShapeSHA256:               strings.Repeat("a", 64),
+		ShapeSource:               "real-agent",
+		CapturedAt:                time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		CapabilityIntervalSeconds: 300,
+		StatusIntervalSeconds:     60,
 	}
 	for i := 0; i < LiveAgentCount; i++ {
 		a := AgentSpec{
