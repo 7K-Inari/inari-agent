@@ -17,11 +17,6 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
-  # Self-restart: the registrationReset Job deletes the agent pod after
-  # patching the persisted control-plane.
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "delete"]
   # Leader election Lease (HA posture, leaderElection.enabled). Full verbs:
   # resourceNames cannot restrict create.
   - apiGroups: ["coordination.k8s.io"]

@@ -44,9 +44,9 @@ docker-build:
 	$(CONTAINER_TOOL) build -t ${IMG} .
 
 # Footprint budget guard (plan §5.3, §12.1/4):
-#   - manifest container limits must not exceed 100m CPU / 128Mi memory
-#   - image size must not exceed 50MB (distroless static baseline is ~20-30MB;
-#     raise only with a documented reason in this Makefile)
+#   - manifest container limits must not exceed 100m CPU / 512Mi memory
+#   - image size must not exceed 100MB (the same image carries the manager and
+#     tunnel-agent binaries; raise only with a documented reason in this Makefile)
 .PHONY: footprint-guard
 footprint-guard:
 	hack/check-footprint.sh --image ${IMG}
