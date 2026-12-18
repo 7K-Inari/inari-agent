@@ -200,6 +200,8 @@ func (a *SimulatedAgent) Stop() {
 	}
 }
 
+func (a *SimulatedAgent) Summary() AgentSummary { return a.Observation.Summary() }
+
 func (a *SimulatedAgent) String() string {
 	return fmt.Sprintf("agentfleet(%s)", a.Spec.Agent.ClusterID)
 }
