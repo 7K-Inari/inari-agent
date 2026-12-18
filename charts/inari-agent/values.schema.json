@@ -160,9 +160,6 @@
         "additionalProperties": true
       }
     },
-    "registrationReset": {
-      "type": "boolean"
-    },
     "kubectlTunnel": {
       "type": "object",
       "properties": {
@@ -248,7 +245,6 @@
     "config",
     "oidcSecret",
     "extraEnv",
-    "registrationReset",
     "kubectlTunnel"
   ],
   "additionalProperties": false

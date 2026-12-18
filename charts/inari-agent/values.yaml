@@ -100,10 +100,6 @@ oidcSecret:
 # for invoke-action against the tenant-local ArgoCD).
 extraEnv: []
 
-# One-shot control-plane reset for the persisted registration ConfigMap
-# (renders a PreSync patch Job). Flip back to false after it succeeds.
-registrationReset: false
-
 # Kubectl tunnel relay (plan §8): the in-cluster agent that dials out to
 # inari-kubeproxy and relays proxied kubectl traffic to the tenant
 # apiserver via hub-minted Impersonate-* headers. Runs as a dedicated

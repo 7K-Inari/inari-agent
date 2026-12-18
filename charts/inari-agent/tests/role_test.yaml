@@ -24,3 +24,12 @@ tests:
             apiGroups: [""]
             resources: ["events"]
             verbs: ["create", "patch", "update"]
+  - it: does not grant pod access for the removed registration reset
+    documentIndex: 0
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["get", "list", "delete"]
