@@ -1,0 +1,102 @@
+package agentfleet
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+func validDataset() *Dataset {
+	d := &Dataset{
+		SchemaVersion: "v1",
+		RunID:         "e2e-run-load",
+		ShapeSHA256:   strings.Repeat("a", 64),
+		ShapeSource:   "real-agent",
+		CapturedAt:    time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+	}
+	for i := 0; i < LiveAgentCount; i++ {
+		a := AgentSpec{
+			TenantID:  "org:e2e",
+			ClusterID: fmt.Sprintf("e2e-run-load-c%03d", i),
+			Capabilities: []CapabilitySpec{{
+				Kind: "crd", Group: "example.io", Name: fmt.Sprintf("widgets%d.example.io", i), Version: "v1", ManagementMode: "observe-only",
+			}},
+		}
+		for j := 0; j < LiveInstanceCount/LiveAgentCount; j++ {
+			a.Statuses = append(a.Statuses, StatusSpec{Resource: ResourceRefSpec{
+				Kind: "Application", Name: fmt.Sprintf("inari-instance-%d-%d", i, j), Namespace: "argocd",
+			}, Health: "healthy", Sync: "synced"})
+		}
+		d.Agents = append(d.Agents, a)
+	}
+	return d
+}
+
+func identitiesFor(d *Dataset) []Identity {
+	out := make([]Identity, 0, len(d.Agents))
+	for _, a := range d.Agents {
+		out = append(out, Identity{
+			TenantID: a.TenantID, ClusterID: a.ClusterID, ClientID: "cluster-" + a.ClusterID,
+			ClientSecret: "mounted-secret", TokenURL: "https://auth.example/token", ControlPlane: "https://inari-e2e.7kgroup.org",
+		})
+	}
+	return out
+}
+
+func TestValidateDatasetLiveShapeAndEnvelope(t *testing.T) {
+	d := validDataset()
+	if err := ValidateDataset(d, true); err != nil {
+		t.Fatalf("valid live dataset rejected: %v", err)
+	}
+
+	missingShape := *d
+	missingShape.ShapeSHA256 = ""
+	if err := ValidateDataset(&missingShape, true); err == nil || !strings.Contains(err.Error(), "shape") {
+		t.Fatalf("missing live shape error = %v, want shape validation", err)
+	}
+
+	wrongCount := *d
+	wrongCount.Agents = wrongCount.Agents[:99]
+	if err := ValidateDataset(&wrongCount, true); err == nil || !strings.Contains(err.Error(), "100") {
+		t.Fatalf("99-agent error = %v, want exact 100-agent gate", err)
+	}
+
+	wrongInstances := validDataset()
+	wrongInstances.Agents[0].Statuses = wrongInstances.Agents[0].Statuses[:49]
+	if err := ValidateDataset(wrongInstances, true); err == nil || !strings.Contains(err.Error(), "5000") {
+		t.Fatalf("4,999-instance error = %v, want exact 5,000-instance gate", err)
+	}
+}
+
+func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
+	d := validDataset()
+	ids := identitiesFor(d)
+	var seen = map[string]bool{}
+	for shardIndex := 0; shardIndex < 4; shardIndex++ {
+		shard, err := SelectShard(d, ids, shardIndex, 4)
+		if err != nil {
+			t.Fatalf("SelectShard(%d): %v", shardIndex, err)
+		}
+		if len(shard.Agents) != 25 {
+			t.Fatalf("shard %d has %d agents, want 25", shardIndex, len(shard.Agents))
+		}
+		for _, a := range shard.Agents {
+			if seen[a.Agent.ClusterID] {
+				t.Fatalf("cluster %s assigned twice", a.Agent.ClusterID)
+			}
+			seen[a.Agent.ClusterID] = true
+			if a.Identity.ClientSecret != "mounted-secret" || a.Identity.ClusterID != a.Agent.ClusterID {
+				t.Fatalf("identity not bound to %s", a.Agent.ClusterID)
+			}
+		}
+	}
+	if len(seen) != LiveAgentCount {
+		t.Fatalf("assigned %d agents, want %d", len(seen), LiveAgentCount)
+	}
+
+	ids[0].ClusterID = "wrong"
+	if _, err := SelectShard(d, ids, 0, 4); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("mismatched identity error = %v", err)
+	}
+}
