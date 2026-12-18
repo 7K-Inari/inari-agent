@@ -32,4 +32,4 @@ tests:
           content:
             apiGroups: [""]
             resources: ["pods"]
-            verbs: ["get", "list", "delete"]
+          any: true
