@@ -24,6 +24,10 @@ type AgentSummary struct {
 	FreshTokens        int              `json:"freshTokens"`
 	TokenFailures      int              `json:"tokenFailures"`
 	TokenLatencyMillis []float64        `json:"tokenLatencyMillis,omitempty"`
+	SendErrors         int              `json:"sendErrors"`
+	CommandEffects     int              `json:"commandEffects"`
+	UniqueCommands     int              `json:"uniqueCommands"`
+	DuplicateEffects   int              `json:"duplicateEffects"`
 }
 
 // Observation is safe for concurrent stream/token/producer callbacks.
@@ -71,6 +75,7 @@ func (o *Observation) recordSend(ev *agentv1.Event, size int, err error) {
 		o.summary.Bytes[ev.Type] += int64(size)
 	} else {
 		o.summary.Messages[ev.Type+":send_error"]++
+		o.summary.SendErrors++
 	}
 }
 

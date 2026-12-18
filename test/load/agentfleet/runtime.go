@@ -200,7 +200,11 @@ func (a *SimulatedAgent) Stop() {
 	}
 }
 
-func (a *SimulatedAgent) Summary() AgentSummary { return a.Observation.Summary() }
+func (a *SimulatedAgent) Summary() AgentSummary {
+	summary := a.Observation.Summary()
+	summary.CommandEffects, summary.UniqueCommands, summary.DuplicateEffects = a.Ledger.Summary()
+	return summary
+}
 
 func (a *SimulatedAgent) String() string {
 	return fmt.Sprintf("agentfleet(%s)", a.Spec.Agent.ClusterID)

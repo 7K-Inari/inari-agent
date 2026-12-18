@@ -56,6 +56,19 @@ func (l *ExecutionLedger) Count(commandID string) int {
 	return l.byID[commandID]
 }
 
+func (l *ExecutionLedger) Summary() (total, unique, duplicates int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	unique = len(l.byID)
+	for _, count := range l.byID {
+		total += count
+		if count > 1 {
+			duplicates += count - 1
+		}
+	}
+	return total, unique, duplicates
+}
+
 func (l *ExecutionLedger) Total() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -167,6 +167,9 @@ func runShapeCLI(ctx context.Context, args []string) error {
 
 func readMountedToken(path string) (string, error) {
 	if path == "" {
+		if token := strings.TrimSpace(os.Getenv("AGENTFLEET_CONTROL_TOKEN")); token != "" {
+			return token, nil
+		}
 		return "", errors.New("agentfleet: mounted token path is required")
 	}
 	raw, err := os.ReadFile(path)
