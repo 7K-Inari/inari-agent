@@ -24,12 +24,10 @@ tests:
             apiGroups: [""]
             resources: ["events"]
             verbs: ["create", "patch", "update"]
-  - it: does not grant pod access for the removed registration reset
+  - it: does not grant pod or wildcard resource access for the removed registration reset
     documentIndex: 0
     asserts:
-      - notContains:
-          path: rules
-          content:
-            apiGroups: [""]
-            resources: ["pods"]
-          any: true
+      - notExists:
+          path: rules[?(@.resources[?(@ == 'pods')])]
+      - notExists:
+          path: rules[?(@.resources[?(@ == '*')])]
