@@ -1,0 +1,45 @@
+package agentfleet
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type fakeControl struct {
+	clusters []string
+}
+
+func (f *fakeControl) Reconnect(ids []string) error {
+	f.clusters = append([]string(nil), ids...)
+	return nil
+}
+func (f *fakeControl) Summaries() []AgentSummary {
+	return []AgentSummary{{ClusterID: "cluster-1", Messages: map[string]int64{"status": 2}}}
+}
+
+func TestControlAuthAndBoundedReconnect(t *testing.T) {
+	controller := &fakeControl{}
+	handler := ControlHandler("run-control-token", controller)
+
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/summary", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized summary status = %d", unauthorized.Code)
+	}
+
+	health := httptest.NewRecorder()
+	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if health.Code != http.StatusOK {
+		t.Fatalf("health status = %d", health.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/reconnect", strings.NewReader(`{"clusterIds":["cluster-1"]}`))
+	req.Header.Set("Authorization", "Bearer run-control-token")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK || len(controller.clusters) != 1 || controller.clusters[0] != "cluster-1" {
+		t.Fatalf("reconnect response=%d clusters=%v", resp.Code, controller.clusters)
+	}
+}

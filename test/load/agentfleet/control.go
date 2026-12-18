@@ -1,0 +1,75 @@
+package agentfleet
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+)
+
+// FleetControl is the bounded control surface used by the server orchestrator.
+type FleetControl interface {
+	Reconnect(clusterIDs []string) error
+	Summaries() []AgentSummary
+}
+
+// ControlHandler exposes health without auth and all data/actions with a
+// run-scoped bearer token.
+func ControlHandler(token string, fleet FleetControl) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	authorized := func(w http.ResponseWriter, r *http.Request) bool {
+		const prefix = "Bearer "
+		got := r.Header.Get("Authorization")
+		if !strings.HasPrefix(got, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(got, prefix)), []byte(token)) != 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("/summary", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !authorized(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"agents": fleet.Summaries()})
+	})
+	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !authorized(w, r) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		defer r.Body.Close()
+		var request struct {
+			ClusterIDs []string `json:"clusterIds"`
+		}
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil || len(request.ClusterIDs) == 0 || len(request.ClusterIDs) > LiveAgentCount {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seen := map[string]bool{}
+		for _, id := range request.ClusterIDs {
+			if id == "" || seen[id] {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seen[id] = true
+		}
+		if err := fleet.Reconnect(request.ClusterIDs); err != nil {
+			if errors.Is(err, context.Canceled) {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
+	})
+	return mux
+}
