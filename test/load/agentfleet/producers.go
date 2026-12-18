@@ -103,6 +103,8 @@ func (p *Producer) emit(ctx context.Context, changed bool) error {
 	return nil
 }
 
+func (p *Producer) SetClient(client stream.Client) { p.client = client }
+
 func (p *Producer) nextEventID(kind string) string {
 	p.eventSeq++
 	return fmt.Sprintf("agentfleet-%s-%s-%d", kind, p.clusterID, p.eventSeq)
