@@ -3,6 +3,7 @@ package agentfleet
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/types/known/anypb"
@@ -17,6 +18,7 @@ import (
 // Producer emits deterministic unchanged snapshots and alternating genuine
 // status transitions through the real stream.Client.
 type Producer struct {
+	mu         sync.Mutex
 	clusterID  string
 	client     stream.Client
 	statuses   []StatusSpec
@@ -35,10 +37,16 @@ func NewProducer(clusterID string, client stream.Client, statuses []StatusSpec, 
 
 // Snapshot replays the current status/addon state, as the real producers do
 // after reconnect when their content-dedupe caches reset.
-func (p *Producer) Snapshot(ctx context.Context) error { return p.emit(ctx, false) }
+func (p *Producer) Snapshot(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.emit(ctx, false)
+}
 
 // Tick alternates an unchanged report and a genuine health/sync transition.
 func (p *Producer) Tick(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.generation++
 	return p.emit(ctx, p.generation%2 == 0)
 }
@@ -103,7 +111,11 @@ func (p *Producer) emit(ctx context.Context, changed bool) error {
 	return nil
 }
 
-func (p *Producer) SetClient(client stream.Client) { p.client = client }
+func (p *Producer) SetClient(client stream.Client) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.client = client
+}
 
 func (p *Producer) nextEventID(kind string) string {
 	p.eventSeq++

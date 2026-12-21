@@ -180,11 +180,13 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 	if err := ValidateDataset(d, false); err != nil {
 		return nil, err
 	}
-	if count <= 0 || index < 0 || index >= count {
+	if count <= 0 || index < 0 || index >= count || count > len(d.Agents) {
 		return nil, fmt.Errorf("agentfleet: invalid shard %d of %d", index, count)
 	}
-	if len(identities) != len(d.Agents) {
-		return nil, fmt.Errorf("agentfleet: identity count %d does not match agent count %d", len(identities), len(d.Agents))
+	start := index * len(d.Agents) / count
+	end := (index + 1) * len(d.Agents) / count
+	if len(identities) != end-start {
+		return nil, fmt.Errorf("agentfleet: shard identity count %d does not match shard agent count %d", len(identities), end-start)
 	}
 	byCluster := make(map[string]Identity, len(identities))
 	for _, id := range identities {
@@ -197,8 +199,6 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 		byCluster[id.ClusterID] = id
 	}
 
-	start := index * len(d.Agents) / count
-	end := (index + 1) * len(d.Agents) / count
 	shard := &Shard{Index: index, Count: count, Agents: make([]RuntimeSpec, 0, end-start)}
 	for _, a := range d.Agents[start:end] {
 		id, ok := byCluster[a.ClusterID]

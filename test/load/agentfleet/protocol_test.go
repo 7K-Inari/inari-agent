@@ -191,6 +191,7 @@ func TestRealOAuth2ConnectResyncAndDuplicateACKRoundTrip(t *testing.T) {
 	agentv1connect.RegisterEventStreamServiceHandler(rpc, gateway)
 	connecthttp.Mount(mux, rpc)
 	srv := httptest.NewUnstartedServer(mux)
+	//nolint:staticcheck // Keep the production h2c transport until stdlib bidi behavior is verified.
 	srv.Config.Handler = h2c.NewHandler(mux, &http2.Server{})
 	srv.Start()
 	defer srv.Close()
@@ -231,20 +232,21 @@ func TestRealOAuth2ConnectResyncAndDuplicateACKRoundTrip(t *testing.T) {
 	agent.Stop()
 	cancel()
 	sawTerminal := false
-	for {
+	sawStatusSnapshot := false
+	for !sawTerminal || !sawStatusSnapshot {
 		select {
 		case ev := <-gateway.events:
+			if agentv1.EventTypeFromString(ev.Type) == agentv1.EventType_EVENT_TYPE_STATUS_UPDATE {
+				sawStatusSnapshot = true
+			}
 			updates := capabilityUpdates(t, []*agentv1.Event{ev})
 			for _, upd := range updates {
 				if upd.FullSync && len(upd.Capabilities) == 0 {
 					sawTerminal = true
 				}
 			}
-		default:
-			if !sawTerminal {
-				t.Fatal("real resync did not emit an empty terminal full-sync chunk")
-			}
-			return
+		case <-time.After(2 * time.Second):
+			t.Fatalf("round trip incomplete: terminal full sync=%t status snapshot=%t", sawTerminal, sawStatusSnapshot)
 		}
 	}
 }

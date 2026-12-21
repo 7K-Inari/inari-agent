@@ -148,13 +148,21 @@ func (c *ObservedClient) Events() <-chan *agentv1.Event { return c.client.Events
 func (c *ObservedClient) Send(ctx context.Context, ev *agentv1.Event) error {
 	err := c.client.Send(ctx, ev)
 	c.observation.recordSend(ev, proto.Size(ev), err)
-	if c.onSend != nil {
+	if err == nil && c.onSend != nil {
 		c.onSend(ev)
 	}
 	return err
 }
 func (c *ObservedClient) SetOnConnectedChange(cb func(bool)) {
-	c.onConnected = cb
+	previous := c.onConnected
+	c.onConnected = func(connected bool) {
+		if previous != nil {
+			previous(connected)
+		}
+		if cb != nil {
+			cb(connected)
+		}
+	}
 	tracked, ok := c.client.(interface{ SetOnConnectedChange(func(bool)) })
 	if !ok {
 		return

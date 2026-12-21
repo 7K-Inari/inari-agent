@@ -76,7 +76,7 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		var request struct {
 			ClusterIDs []string `json:"clusterIds"`
 		}

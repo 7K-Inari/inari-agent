@@ -52,7 +52,7 @@ func TestParseRunOptionsRequiresDisposableTarget(t *testing.T) {
 	if opts.ShardIndex != 1 || opts.ShardCount != 4 || opts.Ingress != ExpectedIngress || opts.Namespace != ExpectedNamespace {
 		t.Fatalf("unexpected options: %+v", opts)
 	}
-	if opts.CapabilityInterval <= 0 || opts.StatusInterval <= 0 || opts.SendTimeout <= 0 {
+	if opts.SendTimeout <= 0 {
 		t.Fatalf("producer defaults not set: %+v", opts)
 	}
 	if _, err := ParseRunOptions(append(args, "--ingress=example.com")); err == nil {

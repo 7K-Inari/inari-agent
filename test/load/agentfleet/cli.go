@@ -132,7 +132,7 @@ func runShapeCLI(ctx context.Context, args []string) error {
 		return raw, summary, nil
 	}
 	server := &http.Server{Addr: listenAddress, Handler: ControlHandlerWithShape(controlToken, controller, provider), ReadHeaderTimeout: 5 * time.Second}
-	defer server.Close()
+	defer func() { _ = server.Close() }()
 	serverErr := make(chan error, 2)
 	go func() { serverErr <- server.ListenAndServe() }()
 	if chartHealthAddress != "" && chartHealthAddress != listenAddress {
@@ -140,7 +140,7 @@ func runShapeCLI(ctx context.Context, args []string) error {
 		probeMux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 		probeMux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 		probeServer := &http.Server{Addr: chartHealthAddress, Handler: probeMux, ReadHeaderTimeout: 5 * time.Second}
-		defer probeServer.Close()
+		defer func() { _ = probeServer.Close() }()
 		go func() { serverErr <- probeServer.ListenAndServe() }()
 	}
 	captureErr := make(chan error, 1)

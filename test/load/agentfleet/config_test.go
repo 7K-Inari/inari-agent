@@ -76,7 +76,8 @@ func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
 	ids := identitiesFor(d)
 	var seen = map[string]bool{}
 	for shardIndex := 0; shardIndex < 4; shardIndex++ {
-		shard, err := SelectShard(d, ids, shardIndex, 4)
+		start, end := shardIndex*len(ids)/4, (shardIndex+1)*len(ids)/4
+		shard, err := SelectShard(d, ids[start:end], shardIndex, 4)
 		if err != nil {
 			t.Fatalf("SelectShard(%d): %v", shardIndex, err)
 		}
@@ -95,6 +96,9 @@ func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
 	}
 	if len(seen) != LiveAgentCount {
 		t.Fatalf("assigned %d agents, want %d", len(seen), LiveAgentCount)
+	}
+	if _, err := SelectShard(d, ids, 0, 4); err == nil {
+		t.Fatal("full fleet identities were accepted for one shard")
 	}
 
 	ids[0].ClusterID = "wrong"

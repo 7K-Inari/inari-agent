@@ -2,12 +2,41 @@ package agentfleet
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/7K-Inari/inari-agent/internal/addonscan"
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 )
+
+func TestProducerSerializesReconnectSnapshotsAndTicks(t *testing.T) {
+	client := &fakeStreamClient{events: make(chan *agentv1.Event)}
+	p := NewProducer("cluster-1", client, []StatusSpec{{
+		Resource: ResourceRefSpec{Kind: "Application", Name: "inari-one"}, Health: "healthy", Sync: "synced",
+	}}, nil, time.Second)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := p.Tick(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			p.SetClient(client)
+			if err := p.Snapshot(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := len(client.sentEvents()); got != 40 {
+		t.Fatalf("concurrent emissions = %d, want 40", got)
+	}
+}
 
 func TestProducerEmitsUnchangedSnapshotsTransitionsAndAddonReports(t *testing.T) {
 	client := &fakeStreamClient{events: make(chan *agentv1.Event)}

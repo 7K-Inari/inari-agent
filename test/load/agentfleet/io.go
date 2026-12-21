@@ -12,19 +12,17 @@ import (
 
 // RunOptions is the explicit live simulator command contract.
 type RunOptions struct {
-	DatasetPath        string
-	IdentitiesPath     string
-	ControlTokenPath   string
-	Scenario           string
-	ShardIndex         int
-	ShardCount         int
-	Ingress            string
-	Namespace          string
-	ListenAddress      string
-	CapabilityInterval time.Duration
-	StatusInterval     time.Duration
-	ApplyLatency       time.Duration
-	SendTimeout        time.Duration
+	DatasetPath      string
+	IdentitiesPath   string
+	ControlTokenPath string
+	Scenario         string
+	ShardIndex       int
+	ShardCount       int
+	Ingress          string
+	Namespace        string
+	ListenAddress    string
+	ApplyLatency     time.Duration
+	SendTimeout      time.Duration
 }
 
 func decodeFixture(path string, out any) error {
@@ -32,7 +30,7 @@ func decodeFixture(path string, out any) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	decoder := json.NewDecoder(io.LimitReader(file, 256<<20))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(out); err != nil {
@@ -87,8 +85,6 @@ func ParseRunOptions(args []string) (RunOptions, error) {
 	flags.StringVar(&opts.Ingress, "ingress", ExpectedIngress, "expected disposable ingress")
 	flags.StringVar(&opts.Namespace, "namespace", ExpectedNamespace, "expected disposable namespace")
 	flags.StringVar(&opts.ListenAddress, "listen-address", ":8080", "control listener")
-	flags.DurationVar(&opts.CapabilityInterval, "capability-interval", 5*time.Minute, "incremental capability interval")
-	flags.DurationVar(&opts.StatusInterval, "status-interval", time.Minute, "status interval")
 	flags.DurationVar(&opts.ApplyLatency, "apply-latency", 50*time.Millisecond, "synthetic command apply latency")
 	flags.DurationVar(&opts.SendTimeout, "send-timeout", 5*time.Second, "non-pong send timeout")
 	if err := flags.Parse(args); err != nil {
@@ -108,7 +104,7 @@ func ParseRunOptions(args []string) (RunOptions, error) {
 	if opts.ShardCount <= 0 || opts.ShardIndex < 0 || opts.ShardIndex >= opts.ShardCount {
 		return RunOptions{}, errors.New("agentfleet: invalid shard selection")
 	}
-	if opts.CapabilityInterval <= 0 || opts.StatusInterval <= 0 || opts.SendTimeout <= 0 || opts.ApplyLatency < 0 {
+	if opts.SendTimeout <= 0 || opts.ApplyLatency < 0 {
 		return RunOptions{}, errors.New("agentfleet: invalid producer timing")
 	}
 	return opts, nil

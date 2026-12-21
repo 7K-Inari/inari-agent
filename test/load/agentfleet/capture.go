@@ -30,6 +30,8 @@ type EventSample struct {
 // CapturedShape is the raw, externally retained replay input.
 type CapturedShape struct {
 	Source       string           `json:"source"`
+	StartedAt    time.Time        `json:"startedAt"`
+	EndedAt      time.Time        `json:"endedAt"`
 	CapturedAt   time.Time        `json:"capturedAt"`
 	SHA256       string           `json:"sha256"`
 	Capabilities []CapabilitySpec `json:"capabilities"`
@@ -58,13 +60,11 @@ type ShapeSummary struct {
 type ShapeCapture struct {
 	mu    sync.Mutex
 	shape CapturedShape
-	start time.Time
-	end   time.Time
 	seen  map[string]bool
 }
 
 func NewShapeCapture() *ShapeCapture {
-	return &ShapeCapture{seen: map[string]bool{}, shape: CapturedShape{Source: "real-agent"}}
+	return &ShapeCapture{seen: map[string]bool{}, shape: CapturedShape{Source: "real-agent", StartedAt: time.Now().UTC()}}
 }
 
 func (c *ShapeCapture) Record(ev *agentv1.Event) {
@@ -77,10 +77,6 @@ func (c *ShapeCapture) Record(ev *agentv1.Event) {
 	if ev.Time != nil {
 		now = ev.Time.AsTime().UTC()
 	}
-	if c.start.IsZero() {
-		c.start = now
-	}
-	c.end = now
 	sample := EventSample{Type: ev.Type, At: now, Bytes: proto.Size(ev)}
 	switch agentv1.EventTypeFromString(ev.Type) {
 	case agentv1.EventType_EVENT_TYPE_CAPABILITY_UPDATE:
@@ -144,8 +140,13 @@ func (c *ShapeCapture) Freeze() (CapturedShape, ShapeSummary, error) {
 	if len(c.shape.Samples) == 0 {
 		return CapturedShape{}, ShapeSummary{}, errors.New("agentfleet: cannot freeze an empty real-agent shape")
 	}
+	now := time.Now().UTC()
 	if c.shape.CapturedAt.IsZero() {
-		c.shape.CapturedAt = time.Now().UTC()
+		c.shape.CapturedAt = now
+	}
+	c.shape.EndedAt = now
+	if c.shape.StartedAt.IsZero() || !c.shape.EndedAt.After(c.shape.StartedAt) {
+		return CapturedShape{}, ShapeSummary{}, errors.New("agentfleet: invalid capture window")
 	}
 	raw := c.shape
 	raw.SHA256 = ""
@@ -171,7 +172,7 @@ func (c *ShapeCapture) Freeze() (CapturedShape, ShapeSummary, error) {
 			}
 		}
 	}
-	summary.DurationSeconds = c.end.Sub(c.start).Seconds()
+	summary.DurationSeconds = raw.EndedAt.Sub(raw.StartedAt).Seconds()
 	if summary.DurationSeconds <= 0 {
 		summary.DurationSeconds = 0.000001
 	}
