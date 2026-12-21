@@ -57,7 +57,9 @@ type fakeGateway struct {
 	closeFirstAfter time.Duration
 	// pingEvery, if > 0, pings the client on an interval after the
 	// handshake instead of only once.
-	pingEvery time.Duration
+	pingEvery      time.Duration
+	handshakeDelay time.Duration
+	connectTimes   []time.Time
 
 	pingOnce sync.Once
 }
@@ -67,6 +69,7 @@ func (f *fakeGateway) recordConnect(auth string) int {
 	defer f.mu.Unlock()
 	f.connects++
 	f.gotAuth = append(f.gotAuth, auth)
+	f.connectTimes = append(f.connectTimes, time.Now())
 	return f.connects
 }
 
@@ -143,6 +146,9 @@ func (f *fakeGateway) handle(send func(*agentv1.ConnectResponse) error, pingDone
 	}
 	var hs agentv1.HandshakeRequest
 	if ev.Payload != nil && ev.Payload.MessageIs(&hs) {
+		if f.handshakeDelay > 0 {
+			time.Sleep(f.handshakeDelay)
+		}
 		// Reply with the handshake response.
 		resp, _ := anypb.New(&agentv1.HandshakeResponse{
 			SessionId:              "session-1",
@@ -475,6 +481,171 @@ func TestTokenRotationReconnectsWithoutBackoff(t *testing.T) {
 	go func() { _ = c.Run(ctx) }()
 
 	waitFor(t, "prompt reconnect after rotation", func() bool { return gw.connectCount() >= 9 })
+}
+
+func TestPlannedRotationDelayIsJitteredWithinValidityAndReuseBounds(t *testing.T) {
+	for _, ttl := range []time.Duration{100 * time.Millisecond, 300 * time.Second, time.Hour} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			margin := min(30*time.Second, ttl/4)
+			minRemaining := min(5*time.Second, margin/2)
+			seen := map[time.Duration]bool{}
+			for i := 0; i < 64; i++ {
+				delay := plannedRotationDelay(ttl)
+				if delay <= 0 || delay >= ttl {
+					t.Fatalf("rotation delay %v outside (0,%v)", delay, ttl)
+				}
+				remaining := ttl - delay
+				if remaining < minRemaining {
+					t.Fatalf("remaining validity %v below reconnect margin %v", remaining, minRemaining)
+				}
+				if remaining >= oauth2TokenReuseMargin {
+					t.Fatalf("remaining validity %v would reuse the old OAuth2 token", remaining)
+				}
+				seen[delay] = true
+			}
+			if len(seen) < 8 {
+				t.Fatalf("planned rotation produced only %d distinct delays", len(seen))
+			}
+		})
+	}
+}
+
+func TestDelayedHandshakeRotationUsesFreshTokenBeforeExpiry(t *testing.T) {
+	const tokenTTL = 3 * time.Second
+	const handshakeDelay = 1200 * time.Millisecond
+	var tokenHits atomic.Int64
+	var issueMu sync.Mutex
+	var issuedAt []time.Time
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenHits.Add(1)
+		issueMu.Lock()
+		issuedAt = append(issuedAt, time.Now())
+		issueMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","token_type":"Bearer","expires_in":3}`, n)
+	}))
+	t.Cleanup(tokenServer.Close)
+	gw := &fakeGateway{handshakeDelay: handshakeDelay}
+	c := newTestClient(t, gw)
+	c.Token = &OAuth2TokenSource{TokenURL: tokenServer.URL, ClientID: "id", ClientSecret: "secret"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	waitFor(t, "rotation after delayed handshake", func() bool { return gw.connectCount() >= 2 })
+
+	gw.mu.Lock()
+	auth := append([]string(nil), gw.gotAuth...)
+	connectedAt := append([]time.Time(nil), gw.connectTimes...)
+	gw.mu.Unlock()
+	issueMu.Lock()
+	issued := append([]time.Time(nil), issuedAt...)
+	issueMu.Unlock()
+	if len(auth) != 2 || auth[0] != "Bearer tok-1" || auth[1] != "Bearer tok-2" {
+		t.Fatalf("session bearer tokens = %v, want fresh tok-1/tok-2", auth)
+	}
+	if len(issued) != 2 || len(connectedAt) != 2 {
+		t.Fatalf("token issues/connects = %d/%d, want 2/2", len(issued), len(connectedAt))
+	}
+	firstExpiry := issued[0].Add(tokenTTL)
+	if !connectedAt[1].Before(firstExpiry) {
+		t.Fatalf("second session connected at %s, at/after first token expiry %s (first connect %s)",
+			connectedAt[1], firstExpiry, connectedAt[0])
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after delayed-handshake rotation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client did not stop after cancellation")
+	}
+}
+
+func TestNonViableTokenExpiryDoesNotCauseImmediateRotationLoop(t *testing.T) {
+	gw := &fakeGateway{}
+	c := newTestClient(t, gw, func(c *ConnectClient) {
+		c.Backoff = Backoff{InitialInterval: 50 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2}
+	})
+	c.Token = expiringToken{ttl: -time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	time.Sleep(75 * time.Millisecond)
+	if got := gw.connectCount(); got > 3 {
+		t.Fatalf("non-viable token caused an immediate rotation loop: %d connects", got)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client did not stop after cancellation")
+	}
+}
+
+func TestPlannedRotationUsesFreshTokenWithoutImmediateSecondRotation(t *testing.T) {
+	var tokenHits atomic.Int64
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","token_type":"Bearer","expires_in":1}`, n)
+	}))
+	t.Cleanup(tokenServer.Close)
+	gw := &fakeGateway{}
+	c := newTestClient(t, gw)
+	c.Token = &OAuth2TokenSource{TokenURL: tokenServer.URL, ClientID: "id", ClientSecret: "secret"}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	waitFor(t, "two token-rotated sessions", func() bool { return gw.connectCount() >= 2 })
+	gw.mu.Lock()
+	auth := append([]string(nil), gw.gotAuth...)
+	gw.mu.Unlock()
+	if len(auth) != 2 || auth[0] != "Bearer tok-1" || auth[1] != "Bearer tok-2" {
+		t.Fatalf("session bearer tokens = %v, want one fresh token per session", auth)
+	}
+	if tokenHits.Load() != 2 {
+		t.Fatalf("token endpoint hits = %d, want 2", tokenHits.Load())
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := gw.connectCount(); got != 2 {
+		t.Fatalf("immediate second rotation produced %d sessions, want 2", got)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("rotating Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rotating client did not stop")
+	}
+}
+
+func TestCancellationDuringPlannedRotationWait(t *testing.T) {
+	gw := &fakeGateway{}
+	c := newTestClient(t, gw)
+	c.Token = expiringToken{ttl: 5 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	waitFor(t, "initial session", func() bool { return gw.connectCount() == 1 })
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run during planned wait: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("cancellation did not interrupt the planned rotation wait")
+	}
+	if got := gw.connectCount(); got != 1 {
+		t.Fatalf("cancellation opened another session: %d", got)
+	}
 }
 
 //nolint:staticcheck // SA1019: pins the x/net/http2 transport the h2c client deliberately keeps (stdlib Protocols h2c hangs connect bidi streams)

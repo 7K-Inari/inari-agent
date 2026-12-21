@@ -273,6 +273,41 @@ func (c *ConnectClient) Run(ctx context.Context) error {
 	}
 }
 
+// plannedRotationDelay jitters a planned reconnect inside the intersection of
+// two safety windows: enough validity remains to reconnect, and the old token
+// is already inside OAuth2's early-refresh margin so it cannot be reused.
+func plannedRotationDelay(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	margin := min(30*time.Second, ttl/4)
+	if margin <= 0 {
+		return 0
+	}
+	base := ttl - margin
+	if base <= 0 {
+		return 0
+	}
+	minRemaining := min(5*time.Second, margin/2)
+	clockSafety := min(time.Second, margin/4)
+	span := min(margin-minRemaining, oauth2TokenReuseMargin-margin-clockSafety)
+	if span < 0 {
+		span = 0
+	}
+	delay := base
+	if span > 0 {
+		offset := time.Duration((rand.Float64()*2 - 1) * float64(span))
+		delay += offset
+	}
+	if remaining := ttl - delay; remaining < minRemaining {
+		delay = ttl - minRemaining
+	}
+	if delay <= 0 {
+		return 0
+	}
+	return delay
+}
+
 // jitterDelay returns 50–100% of d (full jitter) so fleets of agents do not
 // reconnect in lockstep after a gateway outage.
 func jitterDelay(d time.Duration) time.Duration {
@@ -304,6 +339,13 @@ func (c *ConnectClient) session(ctx context.Context) error {
 	token, expiry, err := c.token(ctx)
 	if err != nil {
 		return &handshakeError{fmt.Errorf("stream: fetch token: %w", err)}
+	}
+	var rotationDelay time.Duration
+	if !expiry.IsZero() {
+		rotationDelay = plannedRotationDelay(time.Until(expiry))
+		if rotationDelay <= 0 {
+			return &handshakeError{errors.New("stream: token has no safe rotation window")}
+		}
 	}
 	httpClient := c.HTTPClient
 	if httpClient == nil {
@@ -366,13 +408,13 @@ func (c *ConnectClient) session(ctx context.Context) error {
 	// safe — the handshake is idempotent and checksum-resynced.
 	var rotate <-chan time.Time
 	if !expiry.IsZero() {
-		ttl := time.Until(expiry)
-		margin := min(30*time.Second, ttl/4)
-		if d := ttl - margin; d > 0 {
-			rotate = time.After(d)
-		} else {
-			rotate = time.After(0) // already (nearly) expired: rotate immediately
+		// Connect and handshake consumed part of the token's validity. Base the
+		// timer on what remains now, not on the pre-handshake calculation.
+		rotationDelay = plannedRotationDelay(time.Until(expiry))
+		if rotationDelay <= 0 {
+			return &handshakeError{errors.New("stream: token has no safe rotation window")}
 		}
+		rotate = time.After(rotationDelay)
 	}
 	if log := c.logger(); log != nil {
 		attrs := []any{"sessionID", hsResp.SessionId}
