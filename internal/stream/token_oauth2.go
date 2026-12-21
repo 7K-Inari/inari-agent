@@ -9,6 +9,8 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 )
 
+const oauth2TokenReuseMargin = 45 * time.Second
+
 // OAuth2TokenSource fetches short-lived JWTs via the OAuth2
 // client-credentials grant against the per-cluster Keycloak client (the JWT
 // carries the hardcoded cluster_id claim, plan §5.3). Tokens are cached and
@@ -58,7 +60,7 @@ func (s *OAuth2TokenSource) token(_ context.Context) (*oauth2.Token, error) {
 		// re-opened with the SAME cached token, live only seconds, and
 		// rotate again immediately — the double-rotation churn that makes
 		// access-info flap at every token cycle.
-		s.ts = oauth2.ReuseTokenSourceWithExpiry(nil, cfg.TokenSource(context.Background()), 45*time.Second)
+		s.ts = oauth2.ReuseTokenSourceWithExpiry(nil, cfg.TokenSource(context.Background()), oauth2TokenReuseMargin)
 	}
 	ts := s.ts
 	s.mu.Unlock()
