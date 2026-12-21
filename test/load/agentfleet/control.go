@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -38,7 +39,7 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 	authorized := func(w http.ResponseWriter, r *http.Request) bool {
 		const prefix = "Bearer "
 		got := r.Header.Get("Authorization")
-		if !strings.HasPrefix(got, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(got, prefix)), []byte(token)) != 1 {
+		if token == "" || !strings.HasPrefix(got, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(got, prefix)), []byte(token)) != 1 {
 			w.WriteHeader(http.StatusUnauthorized)
 			return false
 		}
@@ -91,6 +92,11 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request); err != nil || len(request.ClusterIDs) == 0 || len(request.ClusterIDs) > LiveAgentCount {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

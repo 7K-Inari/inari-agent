@@ -58,6 +58,12 @@ func TestValidateDatasetLiveShapeAndEnvelope(t *testing.T) {
 		t.Fatalf("missing live shape error = %v, want shape validation", err)
 	}
 
+	unsafeRunID := validDataset()
+	unsafeRunID.RunID = "e2e-../outside-load"
+	if err := ValidateDataset(unsafeRunID, true); err == nil {
+		t.Fatal("run ID with path traversal passed")
+	}
+
 	wrongCount := *d
 	wrongCount.Agents = wrongCount.Agents[:99]
 	if err := ValidateDataset(&wrongCount, true); err == nil || !strings.Contains(err.Error(), "100") {
@@ -100,6 +106,11 @@ func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
 	if _, err := SelectShard(d, ids, 0, 4); err == nil {
 		t.Fatal("full fleet identities were accepted for one shard")
 	}
+	ids[0].ControlPlane = "https://production.example.com"
+	if _, err := SelectShard(d, ids[:25], 0, 4); err == nil || !strings.Contains(err.Error(), "disposable") {
+		t.Fatalf("non-disposable mounted control plane error = %v", err)
+	}
+	ids[0].ControlPlane = "https://inari-e2e.7kgroup.org"
 
 	ids[0].ClusterID = "wrong"
 	if _, err := SelectShard(d, ids, 0, 4); err == nil || !strings.Contains(err.Error(), "identity") {

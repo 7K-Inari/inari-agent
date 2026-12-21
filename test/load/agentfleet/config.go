@@ -108,6 +108,18 @@ func (r ResourceRefSpec) ProtoResource() *agentv1.ResourceRef {
 	return &agentv1.ResourceRef{Kind: r.Kind, Name: r.Name, Namespace: r.Namespace, Uid: r.UID}
 }
 
+func validRunID(runID string) bool {
+	if len(runID) == 0 || len(runID) > 128 || !strings.HasPrefix(runID, "e2e-") || !strings.Contains(runID, "-load") {
+		return false
+	}
+	for _, r := range runID {
+		if r != '-' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateDataset checks the public fixture contract. Live runs deliberately
 // require the exact approved envelope and an empirical real-agent shape;
 // offline protocol tests may use a smaller dataset.
@@ -118,7 +130,7 @@ func ValidateDataset(d *Dataset, live bool) error {
 	if d.SchemaVersion != "v1" {
 		return fmt.Errorf("agentfleet: unsupported dataset schema %q", d.SchemaVersion)
 	}
-	if !strings.HasPrefix(d.RunID, "e2e-") || !strings.Contains(d.RunID, "-load") {
+	if !validRunID(d.RunID) {
 		return fmt.Errorf("agentfleet: run ID %q is not run-scoped e2e load naming", d.RunID)
 	}
 	if len(d.Agents) == 0 {
@@ -192,6 +204,9 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 	for _, id := range identities {
 		if id.ClusterID == "" || id.ClientSecret == "" || id.ClientID == "" || id.TokenURL == "" || id.ControlPlane == "" {
 			return nil, errors.New("agentfleet: incomplete mounted identity")
+		}
+		if id.ControlPlane != "https://"+ExpectedIngress {
+			return nil, errors.New("agentfleet: mounted identity targets a non-disposable control plane")
 		}
 		if _, exists := byCluster[id.ClusterID]; exists {
 			return nil, fmt.Errorf("agentfleet: duplicate identity for cluster %q", id.ClusterID)

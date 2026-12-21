@@ -48,6 +48,27 @@ func TestControlRejectsWrongMethods(t *testing.T) {
 	}
 }
 
+func TestControlRejectsTrailingJSONAndEmptyToken(t *testing.T) {
+	controller := &fakeControl{}
+	handler := ControlHandler("run-control-token", controller)
+	req := httptest.NewRequest(http.MethodPost, "/reconnect", strings.NewReader(`{"clusterIds":["cluster-1"]}{"clusterIds":["cluster-2"]}`))
+	req.Header.Set("Authorization", "Bearer run-control-token")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, want 400", resp.Code)
+	}
+
+	emptyToken := ControlHandler("", controller)
+	req = httptest.NewRequest(http.MethodGet, "/summary", nil)
+	req.Header.Set("Authorization", "Bearer ")
+	resp = httptest.NewRecorder()
+	emptyToken.ServeHTTP(resp, req)
+	if resp.Code != http.StatusUnauthorized {
+		t.Fatalf("empty token status = %d, want 401", resp.Code)
+	}
+}
+
 func TestControlAuthAndBoundedReconnect(t *testing.T) {
 	controller := &fakeControl{}
 	handler := ControlHandler("run-control-token", controller)
