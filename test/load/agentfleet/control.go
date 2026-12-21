@@ -26,7 +26,15 @@ func ControlHandler(token string, fleet FleetControl) http.Handler {
 func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvider) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if checked, ok := fleet.(interface{ Readiness() error }); ok {
+			if err := checked.Readiness(); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 	authorized := func(w http.ResponseWriter, r *http.Request) bool {
 		const prefix = "Bearer "
 		got := r.Header.Get("Authorization")

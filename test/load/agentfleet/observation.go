@@ -28,6 +28,7 @@ type AgentSummary struct {
 	CommandEffects     int              `json:"commandEffects"`
 	UniqueCommands     int              `json:"uniqueCommands"`
 	DuplicateEffects   int              `json:"duplicateEffects"`
+	RunError           string           `json:"runError,omitempty"`
 }
 
 // Observation is safe for concurrent stream/token/producer callbacks.

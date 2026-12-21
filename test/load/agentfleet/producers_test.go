@@ -2,6 +2,7 @@ package agentfleet
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +36,32 @@ func TestProducerSerializesReconnectSnapshotsAndTicks(t *testing.T) {
 	wg.Wait()
 	if got := len(client.sentEvents()); got != 40 {
 		t.Fatalf("concurrent emissions = %d, want 40", got)
+	}
+}
+
+func TestProducerReplaysOneCompleteFiftyResourceBurstPerCycle(t *testing.T) {
+	client := &fakeStreamClient{events: make(chan *agentv1.Event)}
+	statuses := make([]StatusSpec, 50)
+	for i := range statuses {
+		statuses[i] = StatusSpec{Resource: ResourceRefSpec{Kind: "Application", Name: fmt.Sprintf("app-%d", i)}, Health: "healthy", Sync: "synced"}
+	}
+	producer := NewProducer("cluster-1", client, statuses, nil, time.Second)
+	if err := producer.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := producer.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	events := client.sentEvents()
+	if len(events) != 100 {
+		t.Fatalf("two replay cycles emitted %d statuses, want 100", len(events))
+	}
+	ids := map[string]bool{}
+	for _, event := range events {
+		if ids[event.EventId] {
+			t.Fatalf("duplicate replay event ID %q", event.EventId)
+		}
+		ids[event.EventId] = true
 	}
 }
 

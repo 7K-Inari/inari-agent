@@ -2,23 +2,61 @@ package agentfleet
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 type fakeFleetAgent struct {
 	runs    int
 	stops   int
 	runCh   chan struct{}
+	runErr  error
 	summary AgentSummary
 }
 
 func (f *fakeFleetAgent) Run(context.Context) error {
 	f.runs++
 	f.runCh <- struct{}{}
-	return nil
+	return f.runErr
 }
 func (f *fakeFleetAgent) Stop()                 { f.stops++ }
 func (f *fakeFleetAgent) Summary() AgentSummary { return f.summary }
+
+func TestFleetTerminalRunErrorFailsReadiness(t *testing.T) {
+	shard := &Shard{Agents: []RuntimeSpec{{
+		Agent:    AgentSpec{ClusterID: "cluster-1", TenantID: "org:e2e"},
+		Identity: Identity{ClusterID: "cluster-1", TenantID: "org:e2e", ClientSecret: "mounted-secret"},
+	}}}
+	fleet, err := newFleetWithFactory(shard, RuntimeOptions{}, func(RuntimeSpec, RuntimeOptions) (fleetAgent, error) {
+		return &fakeFleetAgent{runCh: make(chan struct{}, 1), runErr: errors.New("fatal initialization")}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fleet.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-fleet.agents["cluster-1"].(*fakeFleetAgent).runCh
+	handler := ControlHandler("run-control-token", fleet)
+	deadline := time.Now().Add(time.Second)
+	for {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		if response.Code == http.StatusServiceUnavailable {
+			if got := fleet.Summaries()[0].RunError; got != "fatal initialization" {
+				t.Fatalf("preserved Run error = %q", got)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("terminal Run error left readiness at %d", response.Code)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
 func TestFleetReconnectsOnlySelectedAgents(t *testing.T) {
 	shard := &Shard{Agents: []RuntimeSpec{

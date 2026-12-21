@@ -18,11 +18,13 @@ type agentFactory func(RuntimeSpec, RuntimeOptions) (fleetAgent, error)
 
 // Fleet supervises one disjoint shard.
 type Fleet struct {
-	mu      sync.Mutex
-	agents  map[string]fleetAgent
-	ctx     context.Context
-	cancel  context.CancelFunc
-	started bool
+	mu        sync.Mutex
+	agents    map[string]fleetAgent
+	runErrors map[string]string
+	secrets   []string
+	ctx       context.Context
+	cancel    context.CancelFunc
+	started   bool
 }
 
 func NewFleet(shard *Shard, opts RuntimeOptions) (*Fleet, error) {
@@ -35,8 +37,9 @@ func newFleetWithFactory(shard *Shard, opts RuntimeOptions, factory agentFactory
 	if shard == nil || len(shard.Agents) == 0 {
 		return nil, errors.New("agentfleet: empty shard")
 	}
-	fleet := &Fleet{agents: map[string]fleetAgent{}}
+	fleet := &Fleet{agents: map[string]fleetAgent{}, runErrors: map[string]string{}}
 	for _, spec := range shard.Agents {
+		fleet.secrets = append(fleet.secrets, spec.Identity.ClientSecret)
 		if _, exists := fleet.agents[spec.Agent.ClusterID]; exists {
 			return nil, fmt.Errorf("agentfleet: duplicate shard cluster %q", spec.Agent.ClusterID)
 		}
@@ -57,10 +60,20 @@ func (f *Fleet) Start(ctx context.Context) error {
 	}
 	f.ctx, f.cancel = context.WithCancel(ctx)
 	f.started = true
-	for _, agent := range f.agents {
-		go func(a fleetAgent) { _ = a.Run(f.ctx) }(agent)
+	for id, agent := range f.agents {
+		go f.runAgent(f.ctx, id, agent)
 	}
 	return nil
+}
+
+func (f *Fleet) runAgent(ctx context.Context, clusterID string, agent fleetAgent) {
+	err := agent.Run(ctx)
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	f.mu.Lock()
+	f.runErrors[clusterID] = Redact(err.Error(), f.secrets)
+	f.mu.Unlock()
 }
 
 func (f *Fleet) Run(ctx context.Context) error {
@@ -107,9 +120,24 @@ func (f *Fleet) Reconnect(clusterIDs []string) error {
 	}
 	ctx := f.ctx
 	f.mu.Unlock()
-	for _, agent := range selected {
+	for i, agent := range selected {
 		agent.Stop()
-		go func(a fleetAgent) { _ = a.Run(ctx) }(agent)
+		f.mu.Lock()
+		delete(f.runErrors, clusterIDs[i])
+		f.mu.Unlock()
+		go f.runAgent(ctx, clusterIDs[i], agent)
+	}
+	return nil
+}
+
+func (f *Fleet) Readiness() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.started {
+		return errors.New("agentfleet: fleet is not running")
+	}
+	if len(f.runErrors) > 0 {
+		return fmt.Errorf("agentfleet: %d agents have terminal Run errors", len(f.runErrors))
 	}
 	return nil
 }
@@ -118,8 +146,10 @@ func (f *Fleet) Summaries() []AgentSummary {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]AgentSummary, 0, len(f.agents))
-	for _, agent := range f.agents {
-		out = append(out, agent.Summary())
+	for id, agent := range f.agents {
+		summary := agent.Summary()
+		summary.RunError = f.runErrors[id]
+		out = append(out, summary)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ClusterID < out[j].ClusterID })
 	return out
