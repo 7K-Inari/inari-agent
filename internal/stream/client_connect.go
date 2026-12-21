@@ -407,7 +407,13 @@ func (c *ConnectClient) session(ctx context.Context) error {
 	// lifespan cadence (Keycloak default: 300s, issue #28). Reconnect is
 	// safe — the handshake is idempotent and checksum-resynced.
 	var rotate <-chan time.Time
-	if rotationDelay > 0 {
+	if !expiry.IsZero() {
+		// Connect and handshake consumed part of the token's validity. Base the
+		// timer on what remains now, not on the pre-handshake calculation.
+		rotationDelay = plannedRotationDelay(time.Until(expiry))
+		if rotationDelay <= 0 {
+			return &handshakeError{errors.New("stream: token has no safe rotation window")}
+		}
 		rotate = time.After(rotationDelay)
 	}
 	if log := c.logger(); log != nil {

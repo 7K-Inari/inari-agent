@@ -57,7 +57,9 @@ type fakeGateway struct {
 	closeFirstAfter time.Duration
 	// pingEvery, if > 0, pings the client on an interval after the
 	// handshake instead of only once.
-	pingEvery time.Duration
+	pingEvery      time.Duration
+	handshakeDelay time.Duration
+	connectTimes   []time.Time
 
 	pingOnce sync.Once
 }
@@ -67,6 +69,7 @@ func (f *fakeGateway) recordConnect(auth string) int {
 	defer f.mu.Unlock()
 	f.connects++
 	f.gotAuth = append(f.gotAuth, auth)
+	f.connectTimes = append(f.connectTimes, time.Now())
 	return f.connects
 }
 
@@ -143,6 +146,9 @@ func (f *fakeGateway) handle(send func(*agentv1.ConnectResponse) error, pingDone
 	}
 	var hs agentv1.HandshakeRequest
 	if ev.Payload != nil && ev.Payload.MessageIs(&hs) {
+		if f.handshakeDelay > 0 {
+			time.Sleep(f.handshakeDelay)
+		}
 		// Reply with the handshake response.
 		resp, _ := anypb.New(&agentv1.HandshakeResponse{
 			SessionId:              "session-1",
@@ -501,6 +507,59 @@ func TestPlannedRotationDelayIsJitteredWithinValidityAndReuseBounds(t *testing.T
 				t.Fatalf("planned rotation produced only %d distinct delays", len(seen))
 			}
 		})
+	}
+}
+
+func TestDelayedHandshakeRotationUsesFreshTokenBeforeExpiry(t *testing.T) {
+	const tokenTTL = 3 * time.Second
+	const handshakeDelay = 1200 * time.Millisecond
+	var tokenHits atomic.Int64
+	var issueMu sync.Mutex
+	var issuedAt []time.Time
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := tokenHits.Add(1)
+		issueMu.Lock()
+		issuedAt = append(issuedAt, time.Now())
+		issueMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","token_type":"Bearer","expires_in":3}`, n)
+	}))
+	t.Cleanup(tokenServer.Close)
+	gw := &fakeGateway{handshakeDelay: handshakeDelay}
+	c := newTestClient(t, gw)
+	c.Token = &OAuth2TokenSource{TokenURL: tokenServer.URL, ClientID: "id", ClientSecret: "secret"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+	waitFor(t, "rotation after delayed handshake", func() bool { return gw.connectCount() >= 2 })
+
+	gw.mu.Lock()
+	auth := append([]string(nil), gw.gotAuth...)
+	connectedAt := append([]time.Time(nil), gw.connectTimes...)
+	gw.mu.Unlock()
+	issueMu.Lock()
+	issued := append([]time.Time(nil), issuedAt...)
+	issueMu.Unlock()
+	if len(auth) != 2 || auth[0] != "Bearer tok-1" || auth[1] != "Bearer tok-2" {
+		t.Fatalf("session bearer tokens = %v, want fresh tok-1/tok-2", auth)
+	}
+	if len(issued) != 2 || len(connectedAt) != 2 {
+		t.Fatalf("token issues/connects = %d/%d, want 2/2", len(issued), len(connectedAt))
+	}
+	firstExpiry := issued[0].Add(tokenTTL)
+	if !connectedAt[1].Before(firstExpiry) {
+		t.Fatalf("second session connected at %s, at/after first token expiry %s (first connect %s)",
+			connectedAt[1], firstExpiry, connectedAt[0])
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after delayed-handshake rotation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("client did not stop after cancellation")
 	}
 }
 
