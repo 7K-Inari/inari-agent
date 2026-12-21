@@ -1,0 +1,11 @@
+{
+  "source": "offline-test-only-not-live-evidence",
+  "capabilities": [
+    {"kind":"crd","group":"example.io","name":"widgets.example.io","version":"v1","schema":{"type":"object"},"managementMode":"observe-only"}
+  ],
+  "statuses": [
+    {"resource":{"kind":"Application","name":"inari-offline","namespace":"argocd"},"health":"healthy","sync":"synced"}
+  ],
+  "addons": [],
+  "samples": []
+}
