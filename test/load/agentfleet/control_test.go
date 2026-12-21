@@ -37,6 +37,17 @@ func TestShapeEndpointRequiresAuthAndReturnsProvenance(t *testing.T) {
 	}
 }
 
+func TestControlRejectsWrongMethods(t *testing.T) {
+	handler := ControlHandler("run-control-token", &fakeControl{})
+	req := httptest.NewRequest(http.MethodPost, "/summary", nil)
+	req.Header.Set("Authorization", "Bearer run-control-token")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	if resp.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /summary status = %d, want 405", resp.Code)
+	}
+}
+
 func TestControlAuthAndBoundedReconnect(t *testing.T) {
 	controller := &fakeControl{}
 	handler := ControlHandler("run-control-token", controller)

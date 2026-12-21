@@ -37,14 +37,22 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 		return true
 	}
 	mux.HandleFunc("/summary", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !authorized(w, r) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"agents": fleet.Summaries()})
 	})
 	mux.HandleFunc("/shape", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !authorized(w, r) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
 			return
 		}
 		if shape == nil {
@@ -60,7 +68,11 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 		_ = json.NewEncoder(w).Encode(map[string]any{"shape": raw, "summary": summary})
 	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !authorized(w, r) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
