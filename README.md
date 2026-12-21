@@ -43,7 +43,7 @@ TLS-intercepting proxies must trust the proxy CA in the agent container. A WebSo
 
 ## Releases
 
-Tagging `v*.*.*` runs the release pipeline: lint/test/footprint guard → multi-arch image to `ghcr.io/7k-inari/inari-agent` (`:latest` on stable releases) → cosign keyless signature + SPDX SBOM attestation + SLSA3 provenance → install manifest attached to the GitHub Release and the Helm chart pushed to `oci://ghcr.io/7k-inari/charts`. Every merge to `main` publishes `ghcr.io/7k-inari/inari-agent:edge-<sha>` (and `:edge`).
+Releases use **release-please in PR-only mode**. Conventional changes merged to `main` open or update a Release PR; no tag, GitHub Release, or publish occurs until a maintainer merges that PR. `release.yml` then creates the `vX.Y.Z` tag and GitHub Release and runs lint/test/footprint guard → multi-arch image to `ghcr.io/7k-inari/inari-agent` (`:latest` on stable releases) → cosign keyless signature + SPDX SBOM attestation + SLSA3 provenance → install manifest attached to the GitHub Release and the Helm chart pushed to `oci://ghcr.io/7k-inari/charts`. Tag pushes do not trigger the pipeline; never hand-create tags or Releases. Every non-release merge to `main` publishes the pending-version/SHA and `edge` image tags and prerelease. See [docs/release.md](docs/release.md) for the complete flow.
 
 Verify an image:
 
