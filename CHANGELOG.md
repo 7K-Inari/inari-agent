@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.2](https://github.com/7K-Inari/inari-agent/compare/v0.7.1...v0.7.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **agent:** remove obsolete registration reset ([#103](https://github.com/7K-Inari/inari-agent/issues/103)) ([1f570bd](https://github.com/7K-Inari/inari-agent/commit/1f570bd913852bba27eae21f1f251b1ab9a2e213))
+* **deps:** pin inari-api v0.9.0 ([#110](https://github.com/7K-Inari/inari-agent/issues/110)) ([707a32d](https://github.com/7K-Inari/inari-agent/commit/707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9))
+
 ## [0.7.1](https://github.com/7K-Inari/inari-agent/compare/v0.7.0...v0.7.1) (2026-12-10)
 
 
