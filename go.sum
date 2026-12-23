@@ -8,6 +8,8 @@ github.com/7K-Inari/inari-api v0.8.0-f224904 h1:EGwmqJvZ03GXRYzlKUCq1Yh5x0+dDWH1
 github.com/7K-Inari/inari-api v0.8.0-f224904/go.mod h1:gQA00slDZZakEdxsCMWTSQSFhBdA0dRXKhPH10QO0WM=
 github.com/7K-Inari/inari-api v0.8.0 h1:oarXh6k9kSU5/Si7qAW6HOjp8enAbheVMzYzORKdHoY=
 github.com/7K-Inari/inari-api v0.8.0/go.mod h1:UWpuqm/EHxZvBCQiXfRZISGHn36CEcN5w6SAEH6PnNE=
+github.com/7K-Inari/inari-api v0.9.0 h1:AvKk8fv6ZxrEF+sM9TEsLdG1bpFZ0wstSo2MKTSyBBo=
+github.com/7K-Inari/inari-api v0.9.0/go.mod h1:TnbfVS2ffi7bSF+2EYi3IVfF7v5Lb+iwHEs+f7EyCXI=
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/Microsoft/go-winio v0.5.2/go.mod h1:WpS1mjBmmwHBEWmogvA2mj8546UReBk4v8QkMxJ6pZY=

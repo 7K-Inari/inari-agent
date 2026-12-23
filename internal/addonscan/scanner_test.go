@@ -121,6 +121,35 @@ func waitForReport(t *testing.T, sink *eventSink, want int) *agentv1.Event {
 	return nil
 }
 
+func waitForReportItems(t *testing.T, sink *eventSink, expected ...string) map[string]map[string]interface{} {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		reports := sink.reports()
+		if len(reports) > 0 {
+			items := lastReportItems(t, reports[len(reports)-1])
+			complete := true
+			for _, name := range expected {
+				if _, ok := items[name]; !ok {
+					complete = false
+					break
+				}
+			}
+			if complete {
+				return items
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for report containing %v", expected)
+		}
+	}
+}
+
 func TestScannerReportsKnownAddons(t *testing.T) {
 	sink := &eventSink{}
 	meta := fakeMeta(
@@ -131,8 +160,7 @@ func TestScannerReportsKnownAddons(t *testing.T) {
 	)
 	runScanner(t, meta, sink)
 
-	ev := waitForReport(t, sink, 1)
-	items := lastReportItems(t, ev)
+	items := waitForReportItems(t, sink, "platform:cert-manager", "platform:external-secrets")
 	if len(items) != 2 {
 		t.Fatalf("reported %v, want cert-manager + external-secrets", items)
 	}
