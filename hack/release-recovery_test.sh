@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+HELPER="$ROOT/hack/release-recovery.sh"
+TEST_TMP=$(mktemp -d)
+trap 'rm -rf "$TEST_TMP"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+[ -f "$HELPER" ] || fail "release recovery helper is missing: $HELPER"
+# shellcheck source=hack/release-recovery.sh
+source "$HELPER"
+
+assert_eq() {
+  local expected=$1 actual=$2 message=${3:-values differ}
+  [ "$expected" = "$actual" ] || fail "$message: expected [$expected], got [$actual]"
+}
+
+assert_file_contains() {
+  local file=$1 text=$2
+  grep -Fq -- "$text" "$file" || fail "$file does not contain [$text]"
+}
+
+expect_failure() {
+  local message=$1
+  shift
+  local output="$TEST_TMP/expected-failure.log"
+  if "$@" >"$output" 2>&1; then
+    fail "$message: command unexpectedly succeeded"
+  fi
+}
+
+six_checks_json() {
+  jq -n '[
+    {name:"lint",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"test",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"build",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"helm-chart",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"footprint-guard",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"kind-e2e",status:"COMPLETED",conclusion:"SUCCESS"}
+  ]'
+}
+
+source_pr_json() {
+  jq -n --argjson checks "$(six_checks_json)" '{
+    number:110,
+    state:"MERGED",
+    baseRefName:"main",
+    mergeCommit:{oid:"707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9"},
+    mergedAt:"2026-12-23T22:43:47Z",
+    statusCheckRollup:$checks
+  }'
+}
+
+release_pr_json() {
+  jq -n --argjson checks "$(six_checks_json)" '{
+    number:106,
+    state:"OPEN",
+    baseRefName:"main",
+    headRefOid:"da731ee0d729ee97bc3b50802507704a0abded59",
+    mergeCommit:null,
+    mergedAt:null,
+    labels:[{name:"autorelease: pending"}],
+    statusCheckRollup:$checks
+  }'
+}
+
+valid_tag_json() {
+  jq -n '{
+    ref:"refs/tags/v0.7.2",
+    object:{type:"commit",sha:"f5ba2e49bec00cb4cc08f554ca63424208ce578b"}
+  }'
+}
+
+valid_release_json() {
+  local notes
+  notes=$(cat "$TEST_TMP/notes.md")
+  jq -n --arg body "$notes" '{
+    tag_name:"v0.7.2",
+    name:"v0.7.2",
+    target_commitish:"f5ba2e49bec00cb4cc08f554ca63424208ce578b",
+    draft:false,
+    prerelease:false,
+    author:{login:"github-actions[bot]"},
+    body:$body,
+    assets:[{name:"install.yaml"}]
+  }'
+}
+
+write_changelog() {
+  cat >"$TEST_TMP/CHANGELOG.md" <<'EOF'
+# Changelog
+
+## [0.7.2](https://github.com/7K-Inari/inari-agent/compare/v0.7.1...v0.7.2) (2026-12-23)
+
+### Bug Fixes
+
+* registration reset (#103)
+* pin api (#110)
+
+## [0.7.1](https://example.test/v0.7.1) (2026-12-17)
+
+* older change
+EOF
+  extract_release_notes "$TEST_TMP/CHANGELOG.md" >"$TEST_TMP/notes.md"
+}
+
+test_authorization() {
+  local output="$TEST_TMP/authorization.out"
+  (
+    gh() {
+      [ "$1 $2" = "api repos/7K-Inari/inari-agent/collaborators/release-maintainer/permission" ] || return 1
+      [ "$3 $4" = "--jq .permission" ] || return 1
+      echo admin
+    }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  ) >"$output"
+
+  expect_failure "wrong confirmation" bash -c "
+    source '$HELPER'
+    gh() { echo admin; }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION='PUBLISH v0.7.2'
+    assert_dispatch_authorized
+  "
+
+  expect_failure "writer is not maintainer" bash -c "
+    source '$HELPER'
+    gh() { echo write; }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=\$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  "
+
+  expect_failure "push cannot use dispatch recovery" bash -c "
+    source '$HELPER'
+    gh() { echo admin; }
+    GITHUB_EVENT_NAME=push
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=\$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  "
+}
+
+test_pr_evidence() {
+  validate_source_pr_json "$(source_pr_json)"
+  validate_release_pr_json "$(release_pr_json)" false true
+
+  local missing_check
+  missing_check=$(source_pr_json | jq 'del(.statusCheckRollup[] | select(.name == "kind-e2e"))')
+  expect_failure "source PR missing kind-e2e" validate_source_pr_json "$missing_check"
+
+  local wrong_merge
+  wrong_merge=$(source_pr_json | jq '.mergeCommit.oid = "0000000000000000000000000000000000000000"')
+  expect_failure "source PR wrong merge" validate_source_pr_json "$wrong_merge"
+
+  local merged_release_pr
+  merged_release_pr=$(release_pr_json | jq '.state = "MERGED" | .mergeCommit = {oid:"f5ba2e49bec00cb4cc08f554ca63424208ce578b"} | .mergedAt = "now"')
+  expect_failure "release PR must remain unmerged" validate_release_pr_json "$merged_release_pr" false true
+
+  local changed_head
+  changed_head=$(release_pr_json | jq '.headRefOid = "1111111111111111111111111111111111111111"')
+  expect_failure "initial release PR head is pinned" validate_release_pr_json "$changed_head" false true
+  expect_failure "resume head movement needs association" validate_release_pr_json "$changed_head" true false
+  validate_release_pr_json "$changed_head" true true
+}
+
+test_notes_and_release_validation() {
+  write_changelog
+  grep -Fq '## [0.7.2]' "$TEST_TMP/notes.md" || fail "notes heading missing"
+  grep -Fq '#103' "$TEST_TMP/notes.md" || fail "notes omit #103"
+  grep -Fq '#110' "$TEST_TMP/notes.md" || fail "notes omit #110"
+  if grep -Fq 'older change' "$TEST_TMP/notes.md"; then
+    fail "notes include another release"
+  fi
+
+  validate_remote_release_json "$(valid_tag_json)" "$(valid_release_json)" "$TEST_TMP/notes.md"
+  expect_failure "wrong tag target" validate_remote_release_json \
+    "$(valid_tag_json | jq '.object.sha = "0000000000000000000000000000000000000000"')" \
+    "$(valid_release_json)" "$TEST_TMP/notes.md"
+  expect_failure "draft release" validate_remote_release_json \
+    "$(valid_tag_json)" "$(valid_release_json | jq '.draft = true')" "$TEST_TMP/notes.md"
+  expect_failure "wrong notes" validate_remote_release_json \
+    "$(valid_tag_json)" "$(valid_release_json | jq '.body = "wrong"')" "$TEST_TMP/notes.md"
+}
+
+# Install a gh function backed by files so tests can model a mutating API call
+# followed by an independent read-back. The log proves create is never retried.
+install_release_gh_mock() {
+  local state=$1 mode=$2
+  gh() {
+    if [ "$1" = release ] && [ "$2" = create ]; then
+      printf '%s\n' "$*" >>"$state/create.log"
+      if [ "$mode" = 502-ambiguous ]; then
+        return 1
+      fi
+      valid_tag_json >"$state/tag.json"
+      valid_release_json >"$state/release.json"
+      if [ "$mode" = 502-created ]; then
+        return 1
+      fi
+      return 0
+    fi
+    return 1
+  }
+  refresh_release_state() {
+    if [ -f "$state/tag.json" ]; then
+      TAG_EXISTS=true
+      TAG_JSON=$(cat "$state/tag.json")
+    else
+      TAG_EXISTS=false
+      TAG_JSON=
+    fi
+    if [ -f "$state/release.json" ]; then
+      RELEASE_EXISTS=true
+      RELEASE_JSON=$(cat "$state/release.json")
+    else
+      RELEASE_EXISTS=false
+      RELEASE_JSON=
+    fi
+  }
+  preflight() { :; }
+}
+
+run_ensure_release() {
+  local state=$1 mode=$2
+  (
+    cd "$TEST_TMP"
+    install_release_gh_mock "$state" "$mode"
+    RUNNER_TEMP="$state"
+    ensure_release
+  )
+}
+
+test_release_state_machine() {
+  write_changelog
+
+  local state="$TEST_TMP/release-new"
+  mkdir -p "$state"
+  run_ensure_release "$state" success
+  assert_eq 1 "$(wc -l <"$state/create.log")" "new release create count"
+  assert_file_contains "$state/create.log" --target
+  assert_file_contains "$state/create.log" "$EXPECTED_RELEASE_COMMIT"
+  assert_file_contains "$state/create.log" --latest
+
+  state="$TEST_TMP/release-tag-only"
+  mkdir -p "$state"
+  valid_tag_json >"$state/tag.json"
+  run_ensure_release "$state" success
+  assert_eq 1 "$(wc -l <"$state/create.log")" "tag-only release create count"
+  assert_file_contains "$state/create.log" --verify-tag
+
+  state="$TEST_TMP/release-existing"
+  mkdir -p "$state"
+  valid_tag_json >"$state/tag.json"
+  valid_release_json >"$state/release.json"
+  run_ensure_release "$state" success
+  [ ! -e "$state/create.log" ] || fail "existing release was created again"
+
+  state="$TEST_TMP/release-502-created"
+  mkdir -p "$state"
+  run_ensure_release "$state" 502-created
+  assert_eq 1 "$(wc -l <"$state/create.log")" "ambiguous create must reconcile once"
+
+  state="$TEST_TMP/release-502-ambiguous"
+  mkdir -p "$state"
+  expect_failure "ambiguous create without read-back proof" run_ensure_release "$state" 502-ambiguous
+  assert_eq 1 "$(wc -l <"$state/create.log")" "ambiguous create must not retry"
+}
+
+test_image_validation() {
+  local index
+  index=$(jq -n '{manifests:[
+    {platform:{os:"linux",architecture:"amd64"}},
+    {platform:{os:"linux",architecture:"arm64"}},
+    {platform:{os:"unknown",architecture:"unknown"}}
+  ]}')
+  validate_image_index_json "$index"
+  expect_failure "missing arm64" validate_image_index_json \
+    "$(echo "$index" | jq 'del(.manifests[] | select(.platform.architecture == "arm64"))')"
+
+  local config
+  config=$(jq -n --arg sha "$EXPECTED_RELEASE_COMMIT" '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
+  validate_image_config_json "$config"
+  expect_failure "wrong image source revision" validate_image_config_json \
+    "$(echo "$config" | jq '.config.Labels["org.opencontainers.image.revision"] = "bad"')"
+
+  local output="$TEST_TMP/image-output"
+  (
+    crane() {
+      echo "manifest unknown" >&2
+      return 1
+    }
+    GITHUB_OUTPUT="$output"
+    image_state
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing image state"
+}
+
+test_slsa_validation() {
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local workflow=1111111111111111111111111111111111111111
+  local statement
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '[{
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{
+      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      invocation:{configSource:{
+        uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
+        digest:{sha1:$workflow},
+        entryPoint:".github/workflows/release.yml"
+      }}
+    }
+  }]')
+  validate_slsa_statements_json "$statement" "$digest" "$workflow"
+  expect_failure "SLSA wrong workflow source" validate_slsa_statements_json \
+    "$(echo "$statement" | jq '.[0].predicate.invocation.configSource.digest.sha1 = "0000000000000000000000000000000000000000"')" \
+    "$digest" "$workflow"
+  expect_failure "SLSA wrong subject" validate_slsa_statements_json "$statement" \
+    sha256:1111111111111111111111111111111111111111111111111111111111111111 "$workflow"
+}
+
+valid_go_download_json() {
+  jq -n '{
+    Version:"v0.7.2",
+    Origin:{Hash:"f5ba2e49bec00cb4cc08f554ca63424208ce578b",Ref:"refs/tags/v0.7.2"},
+    Sum:"h1:abcdefABCDEF0123456789+/=",
+    GoModSum:"h1:1234567890abcdefABCDEF+/="
+  }'
+}
+
+test_go_verification() {
+  validate_go_download_json "$(valid_go_download_json)"
+  validate_go_download_json "$(valid_go_download_json | jq '.Origin.Ref = "refs/heads/main"')"
+  validate_go_download_json "$(valid_go_download_json | jq '.Origin.Ref = "refs/recovery/reviewed"')"
+  expect_failure "Go wrong hash" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Origin.Hash = "0000000000000000000000000000000000000000"')"
+  expect_failure "Go wrong version" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Version = "v0.7.3"')"
+  expect_failure "Go malformed ref" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Origin.Ref = "main"')"
+  expect_failure "Go missing checksum" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Sum = ""')"
+  expect_failure "Go missing go.mod checksum" validate_go_download_json \
+    "$(valid_go_download_json | jq 'del(.GoModSum)')"
+}
+
+test_immutable_checkout() {
+  (
+    git() {
+      case "$*" in
+        'rev-parse HEAD') echo "$EXPECTED_RELEASE_COMMIT" ;;
+        'rev-parse HEAD^{tree}') echo "$EXPECTED_RELEASE_TREE" ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_immutable_checkout
+  )
+  expect_failure "wrong checkout commit" bash -c "
+    source '$HELPER'
+    git() {
+      case \"\$*\" in
+        'rev-parse HEAD') echo 0000000000000000000000000000000000000000 ;;
+        'rev-parse HEAD^{tree}') echo '$EXPECTED_RELEASE_TREE' ;;
+      esac
+    }
+    assert_immutable_checkout
+  "
+}
+
+TESTS=(
+  test_authorization
+  test_pr_evidence
+  test_notes_and_release_validation
+  test_release_state_machine
+  test_image_validation
+  test_slsa_validation
+  test_go_verification
+  test_immutable_checkout
+)
+
+for test_name in "${TESTS[@]}"; do
+  "$test_name"
+  echo "PASS: $test_name"
+done
+
+echo "All release recovery tests passed (${#TESTS[@]} groups)."
