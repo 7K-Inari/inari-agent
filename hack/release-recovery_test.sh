@@ -284,6 +284,12 @@ test_pr_evidence() {
   wrong_branch=$(release_pr_json | jq '.headRefName = "arbitrary-source"')
   expect_failure "current PR must remain on release-please branch" validate_release_pr_json "$wrong_branch" false
 
+  local wrong_base
+  wrong_base=$(release_pr_json | jq '.baseRefName = "other"')
+  expect_failure "current PR must target main" validate_release_pr_json "$wrong_base" false
+  expect_failure "initial current PR must remain autorelease pending" validate_release_pr_json \
+    "$(release_pr_json | jq '.labels = []')" false
+
   local historical_checks
   historical_checks=$(original_release_check_runs_json)
   expect_failure "original head missing historical kind-e2e" validate_original_release_checks_json \
@@ -643,6 +649,40 @@ test_preflight_conflict_guards() {
     assert_no_orphaned_artifacts() { :; }
     preflight
   " || fail "closed-unmerged resume with provenance and historical checks was rejected"
+
+  # A historical-check API failure is not absence. Run in an independent Bash
+  # process so errexit has the same semantics as the workflow helper invocation.
+  expect_failure "historical check API failure blocks Release creation" bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    refresh_release_state() {
+      TAG_EXISTS=false
+      RELEASE_EXISTS=false
+      TAG_JSON=
+      RELEASE_JSON=
+    }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        'api repos/7K-Inari/inari-agent/commits/da731ee0d729ee97bc3b50802507704a0abded59/check-runs?per_page=100')
+          echo 'historical check API 500' >&2
+          return 1
+          ;;
+        'release create'*)
+          echo create >>'$TEST_TMP/historical-check-api-create.log'
+          return 0
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    ensure_release
+  "
+  [ ! -e "$TEST_TMP/historical-check-api-create.log" ] ||
+    fail "historical check API failure allowed a Release mutation"
 
   expect_failure "newer stable release blocks latest recovery" bash -c "
     source '$HELPER'
