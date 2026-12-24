@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The runbook exports RUN_ID for public verification; never let it leak into
-# the offline state machines and override their controlled GITHUB_SHA values.
-unset RUN_ID
+# The runbook exports run/provenance variables for public verification; never
+# let them leak into offline state machines. Any unmocked curl is a hard failure
+# rather than a possible network fallback (subshell fixtures replace this trap).
+unset RUN_ID GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_OUTPUT SLSA_COSIGN GH_TOKEN GITHUB_TOKEN
+curl() {
+  printf 'unexpected offline network access: curl %s\n' "$*" >&2
+  return 99
+}
+export -f curl
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HELPER="$ROOT/hack/release-recovery.sh"
@@ -529,6 +535,14 @@ test_image_validation() {
     "$(echo "$index" | jq 'del(.manifests[] | select(.platform.architecture == "arm64"))')"
   expect_failure "duplicate amd64 is ambiguous" validate_image_index_json \
     "$(echo "$index" | jq '.manifests += [.manifests[] | select(.platform.architecture == "amd64")]')"
+  expect_failure "duplicate arm64 is ambiguous" validate_image_index_json \
+    "$(echo "$index" | jq '.manifests += [.manifests[] | select(.platform.architecture == "arm64")]')"
+  expect_failure "extra Linux platform is rejected" validate_image_index_json \
+    "$(echo "$index" | jq '.manifests += [{platform:{os:"linux",architecture:"s390x"}}]')"
+  expect_failure "unexpected non-Linux runtime platform is rejected" validate_image_index_json \
+    "$(echo "$index" | jq '.manifests += [{platform:{os:"darwin",architecture:"arm64"}}]')"
+  expect_failure "malformed attestation platform is rejected" validate_image_index_json \
+    "$(echo "$index" | jq '.manifests += [{platform:{os:"unknown",architecture:"amd64"}}]')"
 
   local config
   config=$(jq -n --arg sha "$EXPECTED_RELEASE_COMMIT" '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
@@ -590,10 +604,10 @@ test_slsa_validation() {
   local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   local workflow=1111111111111111111111111111111111111111
   local statement
-  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '[{
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" --arg builder "$SLSA_GENERATOR_IDENTITY" '[{
     subject:[{name:$image,digest:{sha256:$digest}}],
     predicate:{
-      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      builder:{id:$builder},
       invocation:{configSource:{
         uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
         digest:{sha1:$workflow},
@@ -612,6 +626,15 @@ test_slsa_validation() {
     "$digest" "$workflow"
   expect_failure "SLSA generator suffix is not the pinned builder" validate_slsa_statements_json \
     "$(jq --arg builder "${SLSA_GENERATOR_IDENTITY}.evil" '.[0].predicate.builder.id = $builder' <<<"$statement")" \
+    "$digest" "$workflow"
+  expect_failure "SLSA tag ref is not the exact pinned generator SHA" validate_slsa_statements_json \
+    "$(jq --arg builder "${SLSA_GENERATOR_IDENTITY%@*}@refs/tags/v2.1.0" '.[0].predicate.builder.id = $builder' <<<"$statement")" \
+    "$digest" "$workflow"
+  expect_failure "SLSA generator path lookalike is rejected" validate_slsa_statements_json \
+    "$(jq --arg builder "${SLSA_GENERATOR_IDENTITY/.yml@/.yml.evil@}" '.[0].predicate.builder.id = $builder' <<<"$statement")" \
+    "$digest" "$workflow"
+  expect_failure "SLSA generator ref suffix is rejected" validate_slsa_statements_json \
+    "$(jq --arg builder "${SLSA_GENERATOR_IDENTITY}deadbeef" '.[0].predicate.builder.id = $builder' <<<"$statement")" \
     "$digest" "$workflow"
   expect_failure "SLSA wrong repository" validate_slsa_statements_json \
     "$(jq '.[0].predicate.invocation.configSource.uri = "git+https://github.com/other/repository@refs/heads/main"' <<<"$statement")" \
@@ -647,6 +670,8 @@ test_slsa_validation() {
   expect_failure "bare absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
   printf 'Error: none of the attestations matched the predicate type: spdxjson\nregistry unavailable\n' >"$error_file"
   expect_failure "predicate absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'registry unavailable\nError: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1\n' >"$error_file"
+  expect_failure "reverse registry/predicate mixed error is rejected" attestation_error_indicates_absence "$error_file"
   : >"$error_file"
   expect_failure "empty stderr is not absence" attestation_error_indicates_absence "$error_file"
 }
@@ -958,6 +983,9 @@ test_missing_object_error_classification() {
   assert_api_optional_failure_status 1 'gh: authentication failed (HTTP 404)'
   assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 404)'
   assert_api_optional_failure_status 1 $'gh: Not Found (HTTP 404)\ngh: Resource not accessible by integration (HTTP 403)'
+  assert_api_optional_failure_status 1 $'gh: Resource not accessible by integration (HTTP 403)\ngh: Not Found (HTTP 404)'
+  assert_api_optional_failure_status 1 'gh: Not Found (HTTP 404); authentication failed'
+  assert_api_optional_failure_status 1 'authentication failed: gh: Not Found (HTTP 404)'
   assert_api_optional_failure_status 1 'gh: HTTP 401: Requires authentication'
   assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 403)'
   assert_api_optional_failure_status 1 'gh: HTTP 500: internal failure'
@@ -990,6 +1018,8 @@ test_missing_object_error_classification() {
   expect_failure "chart auth error is not absence" chart_error_indicates_absence "$error"
   printf 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found\nHTTP 403: forbidden\n' >"$error"
   expect_failure "mixed chart absence/auth error fails closed" chart_error_indicates_absence "$error"
+  printf 'HTTP 403: forbidden\nError: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found\n' >"$error"
+  expect_failure "reverse mixed chart auth/absence error fails closed" chart_error_indicates_absence "$error"
   printf 'Error: unauthorized while reading ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown\n' >"$error"
   expect_failure "same-line chart auth/manifest error fails closed" chart_error_indicates_absence "$error"
   printf 'Error: ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown; authentication failed\n' >"$error"
@@ -1104,20 +1134,27 @@ test_signature_and_sbom_state() {
   [ ! -e "$TEST_TMP/sbom-both-wrong-identity-output" ] || fail "both-rejected SBOM identity produced exists output"
   assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-both-wrong-identity.calls")" "both-rejected SBOM identity read count"
 
-  printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1; failed to verify certificate identity\n' \
-    >"$TEST_TMP/sbom-same-line-mixed.err"
-  expect_failure "both SBOM reads reject same-line mixed errors" bash -c "
-    source '$HELPER'
-    cosign() {
-      echo call >>'$TEST_TMP/sbom-same-line-mixed.calls'
-      cat '$TEST_TMP/sbom-same-line-mixed.err' >&2
-      return 1
-    }
-    GITHUB_OUTPUT='$TEST_TMP/sbom-same-line-mixed-output'
-    sbom_state '$digest'
-  "
-  [ ! -e "$TEST_TMP/sbom-same-line-mixed-output" ] || fail "same-line mixed SBOM error produced exists output"
-  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-same-line-mixed.calls")" "same-line mixed SBOM read count"
+  for mixed_kind in identity auth; do
+    if [ "$mixed_kind" = identity ]; then
+      suffix='failed to verify certificate identity'
+    else
+      suffix='authentication failed'
+    fi
+    printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1; %s\n' "$suffix" \
+      >"$TEST_TMP/sbom-same-line-$mixed_kind.err"
+    expect_failure "both SBOM reads reject same-line $mixed_kind errors" bash -c "
+      source '$HELPER'
+      cosign() {
+        echo call >>'$TEST_TMP/sbom-same-line-$mixed_kind.calls'
+        cat '$TEST_TMP/sbom-same-line-$mixed_kind.err' >&2
+        return 1
+      }
+      GITHUB_OUTPUT='$TEST_TMP/sbom-same-line-$mixed_kind-output'
+      sbom_state '$digest'
+    "
+    [ ! -e "$TEST_TMP/sbom-same-line-$mixed_kind-output" ] || fail "same-line $mixed_kind SBOM error produced exists output"
+    assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-same-line-$mixed_kind.calls")" "same-line $mixed_kind SBOM read count"
+  done
 
   expect_failure "wrong-subject SBOM is rejected" bash -c "
     source '$HELPER'
@@ -1177,10 +1214,10 @@ test_partial_publication_resume() (
     '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
   sbom_statement=$(sbom_statement_json "$digest")
   sbom_output=$(attestation_output_json "$sbom_statement")
-  slsa_statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
+  slsa_statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" --arg builder "$SLSA_GENERATOR_IDENTITY" '{
     subject:[{name:$image,digest:{sha256:$digest}}],
     predicate:{
-      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      builder:{id:$builder},
       invocation:{configSource:{
         uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
         digest:{sha1:$workflow},
@@ -1194,6 +1231,11 @@ test_partial_publication_resume() (
   make_chart_archive "$state/chart-source" "$state/chart.tgz" 'version: 0.7.2'
   EXPECTED_INSTALL="$state/install.yaml"
   EXPECTED_CHART_TGZ="$state/chart.tgz"
+  RUN_ID=
+  GITHUB_RUN_ID=
+  GITHUB_RUN_ATTEMPT=
+  GH_TOKEN=
+  GITHUB_TOKEN=
   GITHUB_SHA="$corrected_workflow"
   SLSA_COSIGN=legacy_cosign
   : >"$state/sbom.valid"
@@ -1237,7 +1279,10 @@ test_partial_publication_resume() (
     return 1
   }
 
-  curl() { qualifying_recovery_run_json; }
+  curl() {
+    printf '%s\n' "${!#}" >>"$state/curl.calls"
+    qualifying_recovery_run_json
+  }
 
   legacy_cosign() {
     if [ -f "$state/slsa.valid" ]; then
@@ -1334,6 +1379,11 @@ test_partial_publication_resume() (
   run_image_resume_stage
   run_image_resume_stage
 
+  assert_eq 2 "$(wc -l <"$state/curl.calls")" "composed prior-run API calls stayed in the fixture"
+  if ! grep -Fxq 'https://api.github.com/repos/7K-Inari/inari-agent/actions/runs/51666414468' "$state/curl.calls"; then
+    fail "composed resume did not use the expected mocked prior-run endpoint"
+  fi
+
   assert_eq 0 "$(grep -c '^sbom-generate$' "$state/mutations.log" || true)" "composed SBOM generation count"
   assert_eq 0 "$(grep -c '^sbom-attest$' "$state/mutations.log" || true)" "composed SBOM attestation count"
   assert_eq 0 "$(grep -c '^slsa-generate$' "$state/mutations.log" || true)" "composed SLSA generation count"
@@ -1352,6 +1402,11 @@ test_partial_publication_resume() (
 
   run_final_verifier_mock legacy "$slsa_payload" "$digest" "$corrected_workflow" "$state/final.json" 999
   grep -Fq '"result": "verified"' "$state/final.json" || fail "composed partial resume failed final verification"
+  assert_eq 2 "$(wc -l <"$state/final.json.curl")" "final verifier used only mocked current/prior run APIs"
+  grep -Fxq 'https://api.github.com/repos/7K-Inari/inari-agent/actions/runs/999' "$state/final.json.curl" ||
+    fail "final verifier did not validate the new RUN_ID in the fixture"
+  grep -Fxq 'https://api.github.com/repos/7K-Inari/inari-agent/actions/runs/51666414468' "$state/final.json.curl" ||
+    fail "final verifier did not validate prior provenance in the fixture"
 )
 
 # Mock binaries and no-op tool requirements are invoked indirectly by the helper.
@@ -1389,6 +1444,7 @@ run_final_verifier_mock() (
   }
   curl() {
     local url=${!#}
+    printf '%s\n' "$url" >>"$mock_output.curl"
     if [[ "$url" == *"/actions/runs/$EXPECTED_PRIOR_RECOVERY_RUN_ID" ]]; then
       qualifying_recovery_run_json
     elif [ -n "$mock_run_id" ] && [[ "$url" == *"/actions/runs/$mock_run_id" ]]; then
@@ -1425,10 +1481,10 @@ test_provenance_state() {
   local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   local workflow=1111111111111111111111111111111111111111
   local statement payload output state
-  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" --arg builder "$SLSA_GENERATOR_IDENTITY" '{
     subject:[{name:$image,digest:{sha256:$digest}}],
     predicate:{
-      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      builder:{id:$builder},
       invocation:{configSource:{
         uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
         digest:{sha1:$workflow},
@@ -1617,6 +1673,32 @@ test_provenance_state() {
   [ ! -e "$TEST_TMP/slsa-both-wrong-identity-output" ] || fail "both-rejected SLSA identity produced exists output"
   [ ! -e "$TEST_TMP/slsa-both-wrong-identity-current.calls" ] || fail "both-rejected SLSA identity unexpectedly used current fallback"
   assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-both-wrong-identity.calls")" "both-rejected SLSA identity read count"
+
+  for mixed_kind in identity auth; do
+    if [ "$mixed_kind" = identity ]; then
+      suffix='failed to verify certificate identity'
+    else
+      suffix='authentication failed'
+    fi
+    printf 'Error: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1; %s\n' "$suffix" \
+      >"$TEST_TMP/slsa-same-line-$mixed_kind.err"
+    expect_failure "both SLSA reads reject same-line $mixed_kind errors" bash -c "
+      source '$HELPER'
+      legacy_cosign() {
+        echo call >>'$TEST_TMP/slsa-same-line-$mixed_kind.calls'
+        cat '$TEST_TMP/slsa-same-line-$mixed_kind.err' >&2
+        return 1
+      }
+      cosign() { echo unexpected >>'$TEST_TMP/slsa-same-line-$mixed_kind-current.calls'; return 1; }
+      SLSA_COSIGN=legacy_cosign
+      GITHUB_OUTPUT='$TEST_TMP/slsa-same-line-$mixed_kind-output'
+      GITHUB_SHA='$workflow'
+      provenance_state '$digest'
+    "
+    [ ! -e "$TEST_TMP/slsa-same-line-$mixed_kind-output" ] || fail "same-line $mixed_kind SLSA error produced exists output"
+    [ ! -e "$TEST_TMP/slsa-same-line-$mixed_kind-current.calls" ] || fail "same-line $mixed_kind SLSA unexpectedly used current fallback"
+    assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-same-line-$mixed_kind.calls")" "same-line $mixed_kind SLSA read count"
+  done
 
   # Real v3 wording on a signature-only image: the expected generator identity
   # rejects the signature certificate, then any-identity explicitly proves the

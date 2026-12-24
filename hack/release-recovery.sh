@@ -18,8 +18,9 @@ readonly EXPECTED_CHART_REPOSITORY=oci://ghcr.io/7k-inari/charts
 readonly EXPECTED_MODULE=github.com/7K-Inari/inari-agent
 readonly RELEASE_WORKFLOW_IDENTITY="https://github.com/$EXPECTED_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
 readonly SLSA_GENERATOR_PATH=.github/workflows/generator_container_slsa3.yml
-readonly SLSA_GENERATOR_IDENTITY="https://github.com/slsa-framework/slsa-github-generator/$SLSA_GENERATOR_PATH"
-readonly SLSA_GENERATOR_IDENTITY_RE='^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@'
+readonly SLSA_GENERATOR_REF=f7dd8c54c2067bafc12ca7a55595d5ee9b75204a
+readonly SLSA_GENERATOR_IDENTITY="https://github.com/slsa-framework/slsa-github-generator/$SLSA_GENERATOR_PATH@$SLSA_GENERATOR_REF"
+readonly SLSA_GENERATOR_IDENTITY_RE="^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@$SLSA_GENERATOR_REF$"
 # Run 51666414468 generated SLSA at this reviewed recovery workflow commit.
 # Its run metadata must be fetched and validated before this source is accepted;
 # the constant alone is never sufficient provenance evidence.
@@ -537,7 +538,12 @@ validate_image_index_json() {
   local index=$1
   jq -e '
     (([.manifests[]? | select(.platform.os == "linux") | .platform.architecture] |
-      sort) == ["amd64", "arm64"])
+      sort) == ["amd64", "arm64"]) and
+    all(.manifests[]?;
+      ((.platform.os == "linux") and
+       (.platform.architecture == "amd64" or .platform.architecture == "arm64")) or
+      (.platform.os == "unknown" and .platform.architecture == "unknown")
+    )
   ' <<<"$index" >/dev/null || {
     fail "image index must contain exactly linux/amd64 and linux/arm64 runtime platforms"
     return 1
@@ -729,7 +735,7 @@ slsa_statements_match_workflow() {
     --arg builder "$SLSA_GENERATOR_IDENTITY" '
     any(.[];
       (any(.subject[]?; .name == $image and .digest.sha256 == $digest)) and
-      (.predicate.builder.id | startswith($builder + "@")) and
+      .predicate.builder.id == $builder and
       (.predicate.invocation.configSource.uri |
         startswith("git+https://github.com/7K-Inari/inari-agent@")) and
       (.predicate.invocation.configSource.digest.sha1 == $workflow) and

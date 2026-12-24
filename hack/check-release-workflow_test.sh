@@ -102,6 +102,8 @@ if grep -Eq 'kubectl[[:space:]]+(apply|create|replace|patch)' "$workflow"; then
 fi
 
 require_literal "$recovery" 'EXPECTED_PRIOR_RECOVERY_RUN_ID=51666414468'
+require_literal "$recovery" 'SLSA_GENERATOR_REF=f7dd8c54c2067bafc12ca7a55595d5ee9b75204a'
+require_literal "$recovery" '.predicate.builder.id == $builder'
 require_literal "$recovery" 'validate_recovery_run_json() {'
 require_literal "$recovery" '.event == "workflow_dispatch"'
 require_literal "$recovery" '.path == ".github/workflows/release.yml"'

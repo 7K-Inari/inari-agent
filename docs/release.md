@@ -373,7 +373,10 @@ SLSA's `configSource` describes the **actual recovery workflow run that generate
 which may have a later merge SHA; it is not a backdated f5ba2e push event. After run `51666414468`,
 the verifier accepts either the current qualifying run's source or that prior run's exact reviewed
 `fd0c92b` source after the run-metadata checks above, together with the required image subject
-digest, generator identity, repository, and entry point. The full-SHA checkout assertions and the
+digest, generator identity, repository, and entry point. Decoded v0.7.1 and v0.7.2 attestations both
+use the exact builder `generator_container_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a`;
+the verifier requires that full generator identity/ref, not a prefix, tag, or lookalike suffix.
+The full-SHA checkout assertions and the
 signed OCI revision labels bind the built image to f5ba2e. Never spoof the generator's GitHub context.
 
 Go resolution must use the public proxy and sumdb without a private/direct fallback. Require the
