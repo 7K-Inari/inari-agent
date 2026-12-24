@@ -1,0 +1,1096 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+HELPER="$ROOT/hack/release-recovery.sh"
+TEST_TMP=$(mktemp -d)
+trap 'rm -rf "$TEST_TMP"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+[ -f "$HELPER" ] || fail "release recovery helper is missing: $HELPER"
+# shellcheck source=hack/release-recovery.sh
+source "$HELPER"
+
+assert_eq() {
+  local expected=$1 actual=$2 message=${3:-values differ}
+  [ "$expected" = "$actual" ] || fail "$message: expected [$expected], got [$actual]"
+}
+
+assert_file_contains() {
+  local file=$1 text=$2
+  grep -Fq -- "$text" "$file" || fail "$file does not contain [$text]"
+}
+
+expect_failure() {
+  local message=$1
+  shift
+  local output="$TEST_TMP/expected-failure.log"
+  if "$@" >"$output" 2>&1; then
+    fail "$message: command unexpectedly succeeded"
+  fi
+}
+
+six_checks_json() {
+  jq -n '[
+    {name:"lint",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"test",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"build",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"helm-chart",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"footprint-guard",status:"COMPLETED",conclusion:"SUCCESS"},
+    {name:"kind-e2e",status:"COMPLETED",conclusion:"SUCCESS"}
+  ]'
+}
+
+source_pr_json() {
+  jq -n --argjson checks "$(six_checks_json)" '{
+    number:110,
+    state:"MERGED",
+    baseRefName:"main",
+    mergeCommit:{oid:"707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9"},
+    mergedAt:"2026-12-23T22:43:47Z",
+    statusCheckRollup:$checks
+  }'
+}
+
+release_pr_json() {
+  jq -n --argjson checks "$(six_checks_json)" '{
+    number:106,
+    state:"OPEN",
+    baseRefName:"main",
+    headRefOid:"da731ee0d729ee97bc3b50802507704a0abded59",
+    mergeCommit:null,
+    mergedAt:null,
+    labels:[{name:"autorelease: pending"}],
+    statusCheckRollup:$checks
+  }'
+}
+
+valid_tag_json() {
+  jq -n '{
+    ref:"refs/tags/v0.7.2",
+    object:{type:"commit",sha:"f5ba2e49bec00cb4cc08f554ca63424208ce578b"}
+  }'
+}
+
+valid_release_json() {
+  local notes
+  notes=$(cat "$TEST_TMP/notes.md")
+  jq -n --arg body "$notes" '{
+    tag_name:"v0.7.2",
+    name:"v0.7.2",
+    target_commitish:"f5ba2e49bec00cb4cc08f554ca63424208ce578b",
+    draft:false,
+    prerelease:false,
+    author:{login:"github-actions[bot]"},
+    body:$body,
+    assets:[{name:"install.yaml"}]
+  }'
+}
+
+write_changelog() {
+  cat >"$TEST_TMP/CHANGELOG.md" <<'EOF'
+# Changelog
+
+## [0.7.2](https://github.com/7K-Inari/inari-agent/compare/v0.7.1...v0.7.2) (2026-12-23)
+
+### Bug Fixes
+
+* registration reset (#103)
+* pin api (#110)
+
+## [0.7.1](https://example.test/v0.7.1) (2026-12-17)
+
+* older change
+EOF
+  extract_release_notes "$TEST_TMP/CHANGELOG.md" >"$TEST_TMP/notes.md"
+}
+
+# Model the immutable Git evidence instead of depending on the runner's clone.
+# GitHub Actions uses a one-commit checkout by default, and the historical
+# release-PR head is not necessarily on any fetched branch.
+mock_release_commit_git() {
+  case "$*" in
+    "rev-parse --verify ${EXPECTED_RELEASE_COMMIT}^{commit}")
+      printf '%s\n' "$EXPECTED_RELEASE_COMMIT"
+      ;;
+    "rev-parse ${EXPECTED_RELEASE_COMMIT}^{tree}"|"rev-parse ${EXPECTED_RELEASE_PR_HEAD}^{tree}")
+      printf '%s\n' "$EXPECTED_RELEASE_TREE"
+      ;;
+    "show -s --format=%P ${EXPECTED_RELEASE_COMMIT}"|"show -s --format=%P ${EXPECTED_RELEASE_PR_HEAD}")
+      printf '%s\n' "$EXPECTED_SOURCE_MERGE"
+      ;;
+    "show -s --format=%s ${EXPECTED_RELEASE_COMMIT}")
+      printf '%s\n' 'chore(main): release 0.7.2 (#106)'
+      ;;
+    "diff --quiet ${EXPECTED_SOURCE_MERGE} ${EXPECTED_RELEASE_COMMIT}")
+      return 1
+      ;;
+    "diff --name-only ${EXPECTED_SOURCE_MERGE} ${EXPECTED_RELEASE_COMMIT}")
+      printf '%s\n' '.release-please-manifest.json' 'CHANGELOG.md'
+      ;;
+    "show ${EXPECTED_RELEASE_COMMIT}:.release-please-manifest.json")
+      printf '%s\n' '{".":"0.7.2"}'
+      ;;
+    "show ${EXPECTED_RELEASE_COMMIT}:CHANGELOG.md")
+      cat "$TEST_TMP/CHANGELOG.md"
+      ;;
+    "merge-base --is-ancestor ${EXPECTED_RELEASE_COMMIT} origin/main")
+      return 0
+      ;;
+    *)
+      printf 'unexpected mocked git command: %s\n' "$*" >&2
+      return 1
+      ;;
+  esac
+}
+
+assert_release_commit_with_mock() (
+  write_changelog
+  git() { mock_release_commit_git "$@"; }
+  assert_release_commit
+)
+
+assert_release_commit_without_main() (
+  write_changelog
+  git() {
+    if [ "$1" = merge-base ]; then return 1; fi
+    mock_release_commit_git "$@"
+  }
+  assert_release_commit
+)
+
+test_authorization() {
+  local output="$TEST_TMP/authorization.out"
+  (
+    gh() {
+      [ "$1 $2" = "api repos/7K-Inari/inari-agent/collaborators/release-maintainer/permission" ] || return 1
+      [ "$3 $4" = "--jq .permission" ] || return 1
+      echo admin
+    }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  ) >"$output"
+
+  expect_failure "wrong confirmation" bash -c "
+    source '$HELPER'
+    gh() { echo admin; }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION='PUBLISH v0.7.2'
+    assert_dispatch_authorized
+  "
+
+  expect_failure "writer is not maintainer" bash -c "
+    source '$HELPER'
+    gh() { echo write; }
+    GITHUB_EVENT_NAME=workflow_dispatch
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=\$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  "
+
+  expect_failure "push cannot use dispatch recovery" bash -c "
+    source '$HELPER'
+    gh() { echo admin; }
+    GITHUB_EVENT_NAME=push
+    GITHUB_REF=refs/heads/main
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_TRIGGERING_ACTOR=release-maintainer
+    CONFIRMATION=\$EXPECTED_CONFIRMATION
+    assert_dispatch_authorized
+  "
+}
+
+test_pr_evidence() {
+  validate_source_pr_json "$(source_pr_json)"
+  validate_release_pr_json "$(release_pr_json)" false true
+
+  local missing_check
+  missing_check=$(source_pr_json | jq 'del(.statusCheckRollup[] | select(.name == "kind-e2e"))')
+  expect_failure "source PR missing kind-e2e" validate_source_pr_json "$missing_check"
+
+  local wrong_merge
+  wrong_merge=$(source_pr_json | jq '.mergeCommit.oid = "0000000000000000000000000000000000000000"')
+  expect_failure "source PR wrong merge" validate_source_pr_json "$wrong_merge"
+
+  local merged_release_pr
+  merged_release_pr=$(release_pr_json | jq '.state = "MERGED" | .mergeCommit = {oid:"f5ba2e49bec00cb4cc08f554ca63424208ce578b"} | .mergedAt = "now"')
+  expect_failure "release PR must remain unmerged" validate_release_pr_json "$merged_release_pr" false true
+
+  local changed_head
+  changed_head=$(release_pr_json | jq '.headRefOid = "1111111111111111111111111111111111111111"')
+  expect_failure "initial release PR head is pinned" validate_release_pr_json "$changed_head" false true
+  expect_failure "resume head movement needs association" validate_release_pr_json "$changed_head" true false
+  validate_release_pr_json "$changed_head" true true
+}
+
+test_notes_and_release_validation() {
+  write_changelog
+  grep -Fq '## [0.7.2]' "$TEST_TMP/notes.md" || fail "notes heading missing"
+  grep -Fq '#103' "$TEST_TMP/notes.md" || fail "notes omit #103"
+  grep -Fq '#110' "$TEST_TMP/notes.md" || fail "notes omit #110"
+  if grep -Fq 'older change' "$TEST_TMP/notes.md"; then
+    fail "notes include another release"
+  fi
+
+  validate_remote_release_json "$(valid_tag_json)" "$(valid_release_json)" "$TEST_TMP/notes.md"
+  expect_failure "wrong tag target" validate_remote_release_json \
+    "$(valid_tag_json | jq '.object.sha = "0000000000000000000000000000000000000000"')" \
+    "$(valid_release_json)" "$TEST_TMP/notes.md"
+  expect_failure "draft release" validate_remote_release_json \
+    "$(valid_tag_json)" "$(valid_release_json | jq '.draft = true')" "$TEST_TMP/notes.md"
+  expect_failure "wrong notes" validate_remote_release_json \
+    "$(valid_tag_json)" "$(valid_release_json | jq '.body = "wrong"')" "$TEST_TMP/notes.md"
+}
+
+# Install a gh function backed by files so tests can model a mutating API call
+# followed by an independent read-back. The log proves create is never retried.
+install_release_gh_mock() {
+  local state=$1 mode=$2
+  gh() {
+    if [ "$1" = release ] && [ "$2" = create ]; then
+      printf '%s\n' "$*" >>"$state/create.log"
+      if [ "$mode" = 502-ambiguous ]; then
+        return 1
+      fi
+      valid_tag_json >"$state/tag.json"
+      valid_release_json >"$state/release.json"
+      if [ "$mode" = 502-created ]; then
+        return 1
+      fi
+      return 0
+    fi
+    return 1
+  }
+  refresh_release_state() {
+    if [ -f "$state/tag.json" ]; then
+      TAG_EXISTS=true
+      TAG_JSON=$(cat "$state/tag.json")
+    else
+      TAG_EXISTS=false
+      TAG_JSON=
+    fi
+    if [ -f "$state/release.json" ]; then
+      RELEASE_EXISTS=true
+      RELEASE_JSON=$(cat "$state/release.json")
+    else
+      RELEASE_EXISTS=false
+      RELEASE_JSON=
+    fi
+  }
+  preflight() { :; }
+}
+
+run_ensure_release() {
+  local state=$1 mode=$2
+  (
+    cd "$TEST_TMP"
+    install_release_gh_mock "$state" "$mode"
+    RUNNER_TEMP="$state"
+    ensure_release
+  )
+}
+
+test_release_state_machine() {
+  write_changelog
+
+  local state="$TEST_TMP/release-new"
+  mkdir -p "$state"
+  run_ensure_release "$state" success
+  assert_eq 1 "$(wc -l <"$state/create.log")" "new release create count"
+  assert_file_contains "$state/create.log" --target
+  assert_file_contains "$state/create.log" "$EXPECTED_RELEASE_COMMIT"
+  assert_file_contains "$state/create.log" --latest
+
+  state="$TEST_TMP/release-tag-only"
+  mkdir -p "$state"
+  valid_tag_json >"$state/tag.json"
+  run_ensure_release "$state" success
+  assert_eq 1 "$(wc -l <"$state/create.log")" "tag-only release create count"
+  assert_file_contains "$state/create.log" --verify-tag
+
+  state="$TEST_TMP/release-existing"
+  mkdir -p "$state"
+  valid_tag_json >"$state/tag.json"
+  valid_release_json >"$state/release.json"
+  run_ensure_release "$state" success
+  [ ! -e "$state/create.log" ] || fail "existing release was created again"
+
+  state="$TEST_TMP/release-502-created"
+  mkdir -p "$state"
+  run_ensure_release "$state" 502-created
+  assert_eq 1 "$(wc -l <"$state/create.log")" "ambiguous create must reconcile once"
+
+  state="$TEST_TMP/release-502-ambiguous"
+  mkdir -p "$state"
+  expect_failure "ambiguous create without read-back proof" run_ensure_release "$state" 502-ambiguous
+  assert_eq 1 "$(wc -l <"$state/create.log")" "ambiguous create must not retry"
+}
+
+test_image_validation() {
+  local index
+  index=$(jq -n '{manifests:[
+    {platform:{os:"linux",architecture:"amd64"}},
+    {platform:{os:"linux",architecture:"arm64"}},
+    {platform:{os:"unknown",architecture:"unknown"}}
+  ]}')
+  validate_image_index_json "$index"
+  expect_failure "missing arm64" validate_image_index_json \
+    "$(echo "$index" | jq 'del(.manifests[] | select(.platform.architecture == "arm64"))')"
+
+  local config
+  config=$(jq -n --arg sha "$EXPECTED_RELEASE_COMMIT" '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
+  validate_image_config_json "$config"
+  expect_failure "wrong image source revision" validate_image_config_json \
+    "$(echo "$config" | jq '.config.Labels["org.opencontainers.image.revision"] = "bad"')"
+
+  local output="$TEST_TMP/image-output"
+  (
+    crane() {
+      echo "manifest unknown" >&2
+      return 1
+    }
+    GITHUB_OUTPUT="$output"
+    image_state
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing image state"
+
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local expected_index="$index" expected_config="$config" expected_digest="$digest"
+  output="$TEST_TMP/image-existing-output"
+  (
+    crane() {
+      case "$1" in
+        digest) echo "$expected_digest" ;;
+        manifest) echo "$expected_index" ;;
+        config) echo "$expected_config" ;;
+        *) return 1 ;;
+      esac
+    }
+    GITHUB_OUTPUT="$output"
+    image_state
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "existing image state"
+  assert_file_contains "$output" "$digest"
+
+  if (
+    crane() {
+      case "$1" in
+        digest)
+          if [[ "$*" = *':latest' ]]; then
+            echo sha256:1111111111111111111111111111111111111111111111111111111111111111
+          else
+            echo "$expected_digest"
+          fi
+          ;;
+        manifest) echo "$expected_index" ;;
+        config) echo "$expected_config" ;;
+      esac
+    }
+    GITHUB_OUTPUT="$TEST_TMP/image-wrong-latest-output"
+    image_state
+  ) >"$TEST_TMP/image-wrong-latest.log" 2>&1; then
+    fail "different latest digest was accepted"
+  fi
+}
+
+test_slsa_validation() {
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local workflow=1111111111111111111111111111111111111111
+  local statement
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '[{
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{
+      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      invocation:{configSource:{
+        uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
+        digest:{sha1:$workflow},
+        entryPoint:".github/workflows/release.yml"
+      }}
+    }
+  }]')
+  validate_slsa_statements_json "$statement" "$digest" "$workflow"
+  expect_failure "SLSA wrong workflow source" validate_slsa_statements_json \
+    "$(echo "$statement" | jq '.[0].predicate.invocation.configSource.digest.sha1 = "0000000000000000000000000000000000000000"')" \
+    "$digest" "$workflow"
+  expect_failure "SLSA wrong subject" validate_slsa_statements_json "$statement" \
+    sha256:1111111111111111111111111111111111111111111111111111111111111111 "$workflow"
+}
+
+valid_go_download_json() {
+  jq -n '{
+    Version:"v0.7.2",
+    Origin:{Hash:"f5ba2e49bec00cb4cc08f554ca63424208ce578b",Ref:"refs/tags/v0.7.2"},
+    Sum:"h1:abcdefABCDEF0123456789+/=",
+    GoModSum:"h1:1234567890abcdefABCDEF+/="
+  }'
+}
+
+test_go_verification() {
+  validate_go_download_json "$(valid_go_download_json)"
+  validate_go_download_json "$(valid_go_download_json | jq '.Origin.Ref = "refs/heads/main"')"
+  validate_go_download_json "$(valid_go_download_json | jq '.Origin.Ref = "refs/recovery/reviewed"')"
+  expect_failure "Go wrong hash" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Origin.Hash = "0000000000000000000000000000000000000000"')"
+  expect_failure "Go wrong version" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Version = "v0.7.3"')"
+  expect_failure "Go malformed ref" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Origin.Ref = "main"')"
+  expect_failure "Go missing checksum" validate_go_download_json \
+    "$(valid_go_download_json | jq '.Sum = ""')"
+  expect_failure "Go missing go.mod checksum" validate_go_download_json \
+    "$(valid_go_download_json | jq 'del(.GoModSum)')"
+}
+
+test_immutable_checkout() {
+  (
+    git() {
+      case "$*" in
+        'rev-parse HEAD') echo "$EXPECTED_RELEASE_COMMIT" ;;
+        'rev-parse HEAD^{tree}') echo "$EXPECTED_RELEASE_TREE" ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_immutable_checkout
+  )
+  expect_failure "wrong checkout commit" bash -c "
+    source '$HELPER'
+    git() {
+      case \"\$*\" in
+        'rev-parse HEAD') echo 0000000000000000000000000000000000000000 ;;
+        'rev-parse HEAD^{tree}') echo '$EXPECTED_RELEASE_TREE' ;;
+      esac
+    }
+    assert_immutable_checkout
+  "
+}
+
+export TEST_TMP
+export -f source_pr_json release_pr_json six_checks_json valid_tag_json valid_release_json
+
+test_extended_contract_surface() {
+  declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
+  declare -F normal_release_outputs >/dev/null || fail "normal_release_outputs is not implemented"
+  declare -F provenance_state >/dev/null || fail "provenance_state is not implemented"
+  declare -F reconcile_install_asset >/dev/null || fail "reconcile_install_asset is not implemented"
+  declare -F reconcile_chart >/dev/null || fail "reconcile_chart is not implemented"
+  declare -F reconcile_manifests >/dev/null || fail "reconcile_manifests is not implemented"
+  declare -F verify_publication >/dev/null || fail "verify_publication is not implemented"
+}
+
+test_preflight_conflict_guards() {
+  assert_release_commit_with_mock
+  expect_failure "rewritten main loses release containment" assert_release_commit_without_main
+
+  expect_failure "existing Release requires recovery history" bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    source_pr=\$(cat /dev/null)
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        *) return 1 ;;
+      esac
+    }
+    refresh_release_state() {
+      TAG_EXISTS=true
+      RELEASE_EXISTS=true
+      TAG_JSON=\$(valid_tag_json)
+      RELEASE_JSON=\$(valid_release_json)
+    }
+    prior_recovery_attempt() { return 1; }
+    preflight
+  "
+
+  # After this run's finalize-release succeeds, its exact Release is valid
+  # same-run state, not an unexplained preexisting artifact. The deliberately
+  # failing prior-history stub proves that path is not consulted.
+  bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        *) return 1 ;;
+      esac
+    }
+    refresh_release_state() {
+      TAG_EXISTS=true
+      RELEASE_EXISTS=true
+      TAG_JSON=\$(valid_tag_json)
+      RELEASE_JSON=\$(valid_release_json)
+    }
+    assert_current_release_valid() { :; }
+    prior_recovery_attempt() { return 1; }
+    assert_no_newer_stable_release() { :; }
+    assert_no_orphaned_artifacts() { :; }
+    RECOVERY_FINALIZED=success
+    preflight
+  " || fail "same-run finalized Release was rejected without prior history"
+
+  expect_failure "newer stable release blocks latest recovery" bash -c "
+    source '$HELPER'
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100')
+          echo '[{\"tag_name\":\"v0.7.3\",\"draft\":false,\"prerelease\":false}]'
+          ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100') echo '[[]]' ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_no_newer_stable_release
+  "
+
+  expect_failure "newer stable tag without Release blocks latest recovery" bash -c "
+    source '$HELPER'
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100') echo '[]' ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100')
+          echo '[[{\"ref\":\"refs/tags/v0.7.3\"}]]'
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_no_newer_stable_release
+  "
+
+  bash -c "
+    source '$HELPER'
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100')
+          echo '[{\"tag_name\":\"v0.7.2\",\"draft\":false,\"prerelease\":false}]'
+          ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100')
+          echo '[[{\"ref\":\"refs/tags/v0.7.2\"},{\"ref\":\"refs/tags/v0.7.2-edge\"}]]'
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_no_newer_stable_release
+  " || fail "current stable release/tag or prerelease tag was rejected"
+
+  expect_failure "orphan image is rejected" bash -c "
+    source '$HELPER'
+    RELEASE_EXISTS=false
+    package_tag_present() { return 0; }
+    assert_no_orphaned_artifacts
+  "
+
+  expect_failure "package API errors are not absence" bash -c "
+    source '$HELPER'
+    RELEASE_EXISTS=false
+    package_tag_present() { return 1; }
+    assert_no_orphaned_artifacts
+  "
+
+  bash -c "
+    source '$HELPER'
+    api_optional() { return 2; }
+    if package_tag_present inari-agent v0.7.2; then
+      exit 1
+    else
+      status=\$?
+    fi
+    [ \"\$status\" -eq 2 ]
+  " || fail "404 package absence did not preserve status 2"
+
+  bash -c "
+    source '$HELPER'
+    api_optional() { return 1; }
+    if package_tag_present inari-agent v0.7.2; then
+      exit 1
+    else
+      status=\$?
+    fi
+    [ \"\$status\" -eq 1 ]
+  " || fail "package API failure did not preserve status 1"
+
+  expect_failure "original commit workflow run requires review" bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":1}' ;;
+        *) return 1 ;;
+      esac
+    }
+    preflight
+  "
+}
+
+test_signature_and_sbom_state() {
+  local output="$TEST_TMP/signature-output"
+  (
+    cosign() { return 0; }
+    GITHUB_OUTPUT="$output"
+    signature_state sha256:abc
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid signature state"
+
+  output="$TEST_TMP/signature-missing-output"
+  (
+    cosign() { echo 'no matching signatures' >&2; return 1; }
+    GITHUB_OUTPUT="$output"
+    signature_state sha256:abc
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing signature state"
+
+  output="$TEST_TMP/sbom-output"
+  (
+    cosign() { echo 'no matching attestations' >&2; return 1; }
+    GITHUB_OUTPUT="$output"
+    sbom_state sha256:abc
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing SBOM state"
+
+  expect_failure "unexpected signature error" bash -c "
+    source '$HELPER'
+    cosign() { echo 'registry unavailable' >&2; return 1; }
+    GITHUB_OUTPUT='$TEST_TMP/unexpected-signature-output'
+    signature_state sha256:abc
+  "
+}
+
+# Mock binaries and no-op tool requirements are invoked indirectly by the helper.
+# shellcheck disable=SC2317
+run_final_verifier_mock() (
+  local mock_storage=$1 mock_payload=$2 mock_digest=$3 mock_workflow=$4 mock_output=$5
+  legacy_cosign() {
+    if [ "$mock_storage" = legacy ]; then
+      jq -n --arg payload "$mock_payload" '{payload:$payload}'
+      return 0
+    fi
+    echo 'no matching attestations' >&2
+    return 1
+  }
+  cosign() {
+    if [ "$1" = verify ]; then
+      printf 'signature\n' >>"$mock_output.cosign3"
+      return 0
+    fi
+    if [[ "$*" == *'--type spdxjson'* ]]; then
+      printf 'sbom\n' >>"$mock_output.cosign3"
+      return 0
+    fi
+    if [[ "$*" == *'--type slsaprovenance'* ]]; then
+      printf 'slsa\n' >>"$mock_output.cosign3"
+      if [ "$mock_storage" = current ]; then
+        jq -n --arg payload "$mock_payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations: none of the attestations matched the predicate type' >&2
+      return 1
+    fi
+    return 1
+  }
+  crane() { printf '%s\n' "$mock_digest"; }
+  helm() { :; }
+  go() { :; }
+  make() { :; }
+  kustomize() { :; }
+  verify_release_identity() { :; }
+  image_state() { :; }
+  verify_go() { :; }
+  verify_manifest_and_chart() { :; }
+  SLSA_COSIGN=legacy_cosign
+  GITHUB_SHA="$mock_workflow"
+  GITHUB_OUTPUT="$mock_output.state"
+  verify_publication >"$mock_output"
+)
+
+# Mock binaries in this state matrix are invoked indirectly by the helper.
+# shellcheck disable=SC2317
+test_provenance_state() {
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local workflow=1111111111111111111111111111111111111111
+  local statement payload output state
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{
+      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      invocation:{configSource:{
+        uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
+        digest:{sha1:$workflow},
+        entryPoint:".github/workflows/release.yml"
+      }}
+    }
+  }')
+  payload=$(printf '%s' "$statement" | base64 -w0)
+
+  # Valid legacy state is discovered by v2.2.3 without invoking v3 SLSA reads.
+  output="$TEST_TMP/provenance-legacy-output"
+  state="$TEST_TMP/provenance-legacy-v3.log"
+  (
+    legacy_cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    cosign() { echo unexpected >>"$state"; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid legacy provenance state"
+  [ ! -e "$state" ] || fail "legacy provenance unexpectedly used v3 SLSA discovery"
+
+  # Missing storage resumes through exactly one generator; subsequent legacy
+  # states and a complete rerun require no further generator invocation.
+  output="$TEST_TMP/provenance-generation-output"
+  state="$TEST_TMP/provenance-generation-state"
+  local generator_log="$TEST_TMP/provenance-generator.log"
+  (
+    legacy_cosign() {
+      if [ -f "$state" ]; then
+        jq -n --arg payload "$payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations' >&2
+      return 1
+    }
+    cosign() { echo 'no matching attestations: none of the attestations matched the predicate type' >&2; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+    printf 'generator\n' >>"$generator_log"
+    : >"$state"
+    provenance_state "$digest"
+    provenance_state "$digest"
+  )
+  assert_eq false "$(head -n 1 "$output" | cut -d= -f2)" "initial missing provenance state"
+  assert_eq true "$(tail -n 1 "$output" | cut -d= -f2)" "generated legacy provenance state"
+  assert_eq 1 "$(wc -l <"$generator_log")" "generator count after initial generation and rerun"
+
+  # A valid current OCI-referrers attestation is accepted only after legacy
+  # absence, preserving deterministic support for current partial/future state.
+  output="$TEST_TMP/provenance-current-output"
+  (
+    legacy_cosign() { echo 'no matching attestations' >&2; return 1; }
+    cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid current provenance state"
+
+  # Wrong subject and wrong generator identity fail closed rather than becoming
+  # a missing state that could trigger another generator mutation.
+  local wrong_payload
+  wrong_payload=$(printf '%s' "$statement" | jq '.subject[0].digest.sha256 = "0000000000000000000000000000000000000000000000000000000000000000"' | base64 -w0)
+  if (
+    legacy_cosign() { jq -n --arg payload "$wrong_payload" '{payload:$payload}'; }
+    cosign() { return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$TEST_TMP/provenance-wrong-subject-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-wrong-subject.log" 2>&1; then
+    fail "wrong-subject legacy provenance was accepted"
+  fi
+  if (
+    legacy_cosign() {
+      if [[ "$*" == *"--certificate-identity-regexp .*"* ]]; then
+        jq -n --arg payload "$payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations: failed to verify certificate identity' >&2
+      return 1
+    }
+    cosign() { return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$TEST_TMP/provenance-wrong-identity-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-wrong-identity.log" 2>&1; then
+    fail "wrong-identity legacy provenance was accepted"
+  fi
+
+  # The v3-only failure mode cannot silently return to the old behavior.
+  if (
+    cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    GITHUB_OUTPUT="$TEST_TMP/provenance-unset-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-unset.log" 2>&1; then
+    fail "provenance verification accepted an unset legacy cosign path"
+  fi
+
+  # Compose v3 signature/SPDX success with each SLSA storage format through the
+  # real final-verifier orchestration.
+  output="$TEST_TMP/final-verification-legacy.json"
+  run_final_verifier_mock legacy "$payload" "$digest" "$workflow" "$output"
+  grep -Fq '"result": "verified"' "$output" || fail "legacy composed final verification failed"
+  output="$TEST_TMP/final-verification-current.json"
+  run_final_verifier_mock current "$payload" "$digest" "$workflow" "$output"
+  grep -Fq '"result": "verified"' "$output" || fail "current composed final verification failed"
+  for output in "$TEST_TMP/final-verification-legacy.json" "$TEST_TMP/final-verification-current.json"; do
+    grep -Fxq signature "$output.cosign3" || fail "final verification skipped v3 signature verification"
+    grep -Fxq sbom "$output.cosign3" || fail "final verification skipped v3 SPDX verification"
+  done
+  if grep -Fxq slsa "$TEST_TMP/final-verification-legacy.json.cosign3"; then
+    fail "legacy final verification unexpectedly used v3 SLSA discovery"
+  fi
+  grep -Fxq slsa "$TEST_TMP/final-verification-current.json.cosign3" >/dev/null || fail "current final verification skipped v3 SLSA discovery"
+}
+
+test_go_independent_downloads() {
+  local log="$TEST_TMP/go-download.log"
+  (
+    go() {
+      local count=0
+      [ ! -f "$log.count" ] || count=$(cat "$log.count")
+      count=$((count + 1))
+      echo "$count" >"$log.count"
+      echo "$GOMODCACHE" >>"$log"
+      valid_go_download_json | jq '.Origin.Ref = "refs/heads/main"'
+    }
+    verify_go >"$TEST_TMP/go-verification-record.json"
+  )
+  assert_eq 2 "$(wc -l <"$log")" "independent Go download count"
+  assert_eq 2 "$(sort -u "$log" | wc -l)" "isolated Go module caches"
+  assert_file_contains "$TEST_TMP/go-verification-record.json" 'refs/heads/main'
+}
+
+make_chart_archive() {
+  local base=$1 archive=$2 text=$3
+  mkdir -p "$base/inari-agent/templates"
+  printf '%s\n' "$text" >"$base/inari-agent/Chart.yaml"
+  echo 'kind: Deployment' >"$base/inari-agent/templates/deployment.yaml"
+  tar -C "$base" -czf "$archive" inari-agent
+}
+
+test_install_asset_reconciliation() {
+  local state="$TEST_TMP/install-identical"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  (
+    EXPECTED_INSTALL="$state/install.yaml"
+    gh() {
+      if [ "$1 $2" = 'release download' ]; then
+        local dir
+        while [ $# -gt 0 ]; do
+          if [ "$1" = --dir ]; then dir=$2; break; fi
+          shift
+        done
+        cp "$EXPECTED_INSTALL" "$dir/install.yaml"
+        return 0
+      fi
+      if [ "$1 $2" = 'release upload' ]; then
+        echo upload >>"$state/mutations.log"
+        return 1
+      fi
+      return 1
+    }
+    reconcile_install_asset
+  )
+  [ ! -e "$state/mutations.log" ] || fail "identical install asset was overwritten"
+
+  state="$TEST_TMP/install-absent"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  (
+    EXPECTED_INSTALL="$state/install.yaml"
+    gh() {
+      if [ "$1 $2" = 'release download' ]; then
+        echo 'no assets match' >&2
+        return 1
+      fi
+      if [ "$1 $2" = 'release upload' ]; then
+        printf '%s\n' "$*" >>"$state/mutations.log"
+        return 0
+      fi
+      return 1
+    }
+    reconcile_install_asset
+  )
+  assert_eq 1 "$(wc -l <"$state/mutations.log")" "missing install upload count"
+  if grep -Fq -- --clobber "$state/mutations.log"; then fail "install upload used clobber"; fi
+
+  state="$TEST_TMP/install-conflict"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  expect_failure "different install asset is immutable" bash -c "
+    source '$HELPER'
+    EXPECTED_INSTALL='$state/install.yaml'
+    gh() {
+      if [ \"\$1 \$2\" = 'release download' ]; then
+        while [ \$# -gt 0 ]; do
+          if [ \"\$1\" = --dir ]; then dir=\$2; break; fi
+          shift
+        done
+        echo different >\"\$dir/install.yaml\"
+        return 0
+      fi
+      echo mutation >>'$state/mutations.log'
+      return 1
+    }
+    reconcile_install_asset
+  "
+  [ ! -e "$state/mutations.log" ] || fail "conflicting install asset was overwritten"
+}
+
+test_chart_reconciliation() {
+  local state="$TEST_TMP/chart-identical"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  make_chart_archive "$state/remote" "$state/remote.tgz" 'version: 0.7.2'
+  (
+    EXPECTED_CHART_TGZ="$state/chart.tgz"
+    helm() {
+      case "$1" in
+        pull) cp "$state/remote.tgz" "${!#}/inari-agent-0.7.2.tgz" ;;
+        push) echo push >>"$state/mutations.log"; return 1 ;;
+        lint) return 0 ;;
+        template)
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    reconcile_chart
+  )
+  [ ! -e "$state/mutations.log" ] || fail "identical chart was repushed"
+
+  state="$TEST_TMP/chart-absent"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  (
+    EXPECTED_CHART_TGZ="$state/chart.tgz"
+    helm() {
+      case "$1" in
+        pull) echo 'not found' >&2; return 1 ;;
+        registry) return 0 ;;
+        push) printf '%s\n' "$*" >>"$state/mutations.log"; return 0 ;;
+        lint) return 0 ;;
+        template)
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    reconcile_chart
+  )
+  assert_eq 1 "$(wc -l <"$state/mutations.log")" "missing chart push count"
+
+  state="$TEST_TMP/chart-conflict"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  make_chart_archive "$state/remote" "$state/remote.tgz" 'version: 9.9.9'
+  expect_failure "different chart is immutable" bash -c "
+    source '$HELPER'
+    EXPECTED_CHART_TGZ='$state/chart.tgz'
+    helm() {
+      case \"\$1\" in
+        pull)
+          while [ \$# -gt 0 ]; do
+            if [ \"\$1\" = --destination ]; then dir=\$2; break; fi
+            shift
+          done
+          cp '$state/remote.tgz' \"\$dir/inari-agent-0.7.2.tgz\"
+          ;;
+        push) echo push >>'$state/mutations.log'; return 1 ;;
+        *) return 0 ;;
+      esac
+    }
+    reconcile_chart
+  "
+  [ ! -e "$state/mutations.log" ] || fail "conflicting chart was repushed"
+}
+
+test_normal_push_outputs() {
+  local output="$TEST_TMP/normal-release-output"
+  (
+    RP_RELEASE_CREATED=true
+    RP_TAG_NAME=v9.8.7
+    RP_VERSION=9.8.7
+    RP_SHA=1111111111111111111111111111111111111111
+    GITHUB_SHA="$RP_SHA"
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT="$output"
+    normal_release_outputs
+  )
+  assert_file_contains "$output" 'publish=true'
+  assert_file_contains "$output" 'tag_name=v9.8.7'
+  assert_file_contains "$output" 'version=9.8.7'
+  assert_file_contains "$output" 'sha=1111111111111111111111111111111111111111'
+
+  output="$TEST_TMP/normal-nonrelease-output"
+  (
+    RP_RELEASE_CREATED=false
+    RP_TAG_NAME=
+    RP_VERSION=
+    RP_SHA=
+    GITHUB_SHA=1111111111111111111111111111111111111111
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT="$output"
+    normal_release_outputs
+  )
+  assert_file_contains "$output" 'publish=false'
+  if grep -Fq 'tag_name=' "$output"; then fail "non-release push produced a tag output"; fi
+
+  expect_failure "normal release cannot bind a different commit" bash -c "
+    source '$HELPER'
+    RP_RELEASE_CREATED=true
+    RP_TAG_NAME=v9.8.7
+    RP_VERSION=9.8.7
+    RP_SHA=0000000000000000000000000000000000000000
+    GITHUB_SHA=1111111111111111111111111111111111111111
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT='$TEST_TMP/normal-wrong-output'
+    normal_release_outputs
+  "
+}
+
+TESTS=(
+  test_extended_contract_surface
+  test_normal_push_outputs
+  test_authorization
+  test_pr_evidence
+  test_notes_and_release_validation
+  test_release_state_machine
+  test_image_validation
+  test_slsa_validation
+  test_go_verification
+  test_immutable_checkout
+  test_preflight_conflict_guards
+  test_signature_and_sbom_state
+  test_provenance_state
+  test_go_independent_downloads
+  test_install_asset_reconciliation
+  test_chart_reconciliation
+)
+
+for test_name in "${TESTS[@]}"; do
+  "$test_name"
+  echo "PASS: $test_name"
+done
+
+echo "All release recovery tests passed (${#TESTS[@]} groups)."

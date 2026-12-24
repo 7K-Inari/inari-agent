@@ -12,9 +12,9 @@ flowchart LR
   B --> C[Release PR: version bump + CHANGELOG]
   C --> D[ci.yaml required checks gate the PR]
   D --> E[Maintainer merges Release PR]
-  E --> F[release.yml detect job]
-  F --> G[verify: semver, module path, lint/test/footprint]
-  G --> H[tag vX.Y.Z + GitHub Release]
+  E --> F[release.yml release-please job]
+  F --> G[tag vX.Y.Z + GitHub Release]
+  G --> H[verify: semver, module path, lint/test/footprint]
   H --> I[image: build/push, cosign, SBOM]
   I --> J[provenance: SLSA3]
   I --> K[manifests: install.yaml + chart OCI]
@@ -27,12 +27,11 @@ flowchart LR
 2. **Human gate** — a maintainer reviews and manually merges the Release PR. The normal CI
    (`ci.yaml`: lint, test, footprint-guard, kind-e2e) runs on the PR via the `pull_request`
    trigger and must be a required check.
-3. **Execute** — `.github/workflows/release.yml` runs on push to `main`. Its `detect` job
-   proceeds only when the head commit matches `^chore(\(main\))?: release` **or**
-   `.release-please-manifest.json` changed in the push. It then reads the version from the
-   manifest, verifies (semver, go module path vs major version, lint/test/footprint), creates
-   and pushes tag `vX.Y.Z`, creates the GitHub Release with the changelog section as body, and
-   runs the publish jobs:
+3. **Execute** — `.github/workflows/release.yml` runs on push to `main`. Its `release` job uses
+   `release-please-action` with `skip-github-pull-request: true`, so it finds the newly merged,
+   still-pending Release PR and creates tag `vX.Y.Z` plus the GitHub Release with the changelog
+   section as body. It does not open or update a Release PR. The `verify` job then checks semver,
+   Go module path versus major version, lint/test/footprint, and the publish jobs run:
    - `image` — multi-arch build/push to `ghcr.io/7k-inari/inari-agent:vX.Y.Z` (`:latest` only
      for stable releases), cosign keyless sign, SBOM generation + attestation.
    - `provenance` — SLSA3 container provenance via slsa-github-generator.
@@ -120,5 +119,275 @@ After merging a Release PR:
    `cosign verify ghcr.io/7k-inari/inari-agent:vX.Y.Z` succeeds; SBOM attestation and SLSA
    provenance are present (`cosign verify-attestation`).
 4. `helm pull oci://ghcr.io/7k-inari/charts/inari-agent --version X.Y.Z` succeeds.
-5. A non-release push to main leaves `detect` at `released=false` — nothing is tagged or
-   published; the edge image still ships via `ci.yaml`.
+5. A non-release push to main leaves release-please's `release_created` output false — nothing is
+   tagged or published; the edge image still ships via `edge.yml`.
+
+## Recovering v0.7.2 after a missed push event
+
+This is a fixed-purpose recovery for one reviewed fault, not a general release mechanism. PR #110
+merged as `707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9`. The squash result on main is
+`f5ba2e49bec00cb4cc08f554ca63424208ce578b` with tree
+`9286d25b5b98ff5b506853d08ec774a32c25d3fc`, but PR #106 stayed OPEN at
+`da731ee0d729ee97bc3b50802507704a0abded59` with no `mergeCommit`/`mergedAt`, and no `release.yml`
+run or public v0.7.2 artifact was created. Identical trees prove content equivalence, not
+publication.
+
+The recovery path in `release.yml` uses only a maintainer-only `workflow_dispatch` with an exact
+confirmation phrase. It does not call release-please for recovery: release-please searches merged
+pending PRs and cannot discover the still-open #106. After guards and the normal `verify` job pass,
+reviewed automation creates the ordinary GitHub Release at the fixed full commit; GitHub creates
+the associated lightweight tag through that Release operation. No manual tag, second #106 merge,
+empty commit, history rewrite, or substitute 0.7.3 is involved.
+
+The workflow reuses the normal image/sign/SBOM/SLSA/manifests/chart jobs. Every source checkout and
+the clean Docker `git archive` context use `f5ba2e`; the helper itself comes from a separate
+checkout of the reviewed recovery workflow commit. Existing artifacts are validated by digest or
+normalized content and reused. Missing stages resume without force, asset clobber, rebuild/repush,
+or duplicate attestation. A 502/timeout is resolved by read-back, never a blind retry.
+
+### Recovery review gates
+
+Main currently has no branch protection or rulesets. Do not use `gh pr checks --required`: it can
+select zero checks. Watch **all** checks and make the explicit assertions below. At least one
+current maintainer/admin approval must name the same head. Any later head invalidates both review
+and checks.
+
+Run from an up-to-date checkout of this recovery PR. Required local tools for later verification:
+`gh`, `git`, `jq`, `go`, `crane`, `cosign`, `helm`, `kustomize`, and standard Unix utilities.
+
+```bash
+set -euo pipefail
+export REPO=7K-Inari/inari-agent
+export RELEASE_COMMIT=f5ba2e49bec00cb4cc08f554ca63424208ce578b
+export RELEASE_TREE=9286d25b5b98ff5b506853d08ec774a32c25d3fc
+export TAG=v0.7.2
+export VERSION=0.7.2
+export IMAGE=ghcr.io/7k-inari/inari-agent
+export CHART=oci://ghcr.io/7k-inari/charts/inari-agent
+export CONFIRMATION='PUBLISH v0.7.2 AT f5ba2e49bec00cb4cc08f554ca63424208ce578b'
+
+# Replace only this placeholder with the reviewed recovery PR number.
+export RECOVERY_PR=<RECOVERY_PR_NUMBER>
+export RECOVERY_HEAD="$(gh pr view "$RECOVERY_PR" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+gh pr diff "$RECOVERY_PR" --repo "$REPO"
+gh pr view "$RECOVERY_PR" --repo "$REPO" \
+  --json number,title,state,headRefOid,baseRefName,reviews,statusCheckRollup,url
+gh pr checks "$RECOVERY_PR" --repo "$REPO" --watch
+
+# The head must be unchanged after all checks finish.
+test "$(gh pr view "$RECOVERY_PR" --repo "$REPO" --json headRefOid --jq .headRefOid)" = "$RECOVERY_HEAD"
+export RECOVERY_EVIDENCE="$(mktemp)"
+gh pr view "$RECOVERY_PR" --repo "$REPO" \
+  --json headRefOid,statusCheckRollup,reviews >"$RECOVERY_EVIDENCE"
+
+# Six named checks must be green at this head; no check may be failed/pending;
+# at least one approval must be recorded against this head.
+jq -e --arg head "$RECOVERY_HEAD" '
+  . as $pr |
+  ($pr.headRefOid == $head) and
+  (["lint", "test", "build", "helm-chart", "footprint-guard", "kind-e2e"] |
+    all(. as $name |
+      any($pr.statusCheckRollup[]?;
+        .name == $name and .status == "COMPLETED" and .conclusion == "SUCCESS"))) and
+  ((any($pr.statusCheckRollup[]?;
+      .status != "COMPLETED" or
+      (.conclusion | IN("FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"))) | not)) and
+  (any($pr.reviews[]?; .state == "APPROVED" and .commit.oid == $head))
+' "$RECOVERY_EVIDENCE"
+
+# At least one same-head approver must currently have admin or maintain access.
+MAINTAINER_APPROVER=
+while IFS= read -r REVIEWER; do
+  [ -n "$REVIEWER" ] || continue
+  ROLE="$(gh api "repos/$REPO/collaborators/$REVIEWER/permission" --jq .permission)"
+  if [ "$ROLE" = admin ] || [ "$ROLE" = maintain ]; then
+    MAINTAINER_APPROVER="$REVIEWER"
+    break
+  fi
+done < <(jq -r --arg head "$RECOVERY_HEAD" \
+  '.reviews[]? | select(.state == "APPROVED" and .commit.oid == $head) | .author.login' \
+  "$RECOVERY_EVIDENCE")
+test -n "$MAINTAINER_APPROVER"
+
+# Repeat immediately before merging; a new head restarts review and CI.
+test "$(gh pr view "$RECOVERY_PR" --repo "$REPO" --json headRefOid --jq .headRefOid)" = "$RECOVERY_HEAD"
+```
+
+**The user—not the agent—must merge the reviewed recovery PR.** Never merge #106. After the recovery
+PR merges, revalidate the immutable release evidence before the initial dispatch:
+
+```bash
+git fetch origin main
+git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
+test "$(git rev-parse "$RELEASE_COMMIT^{tree}")" = "$RELEASE_TREE"
+test "$(git rev-parse "$RELEASE_COMMIT^")" = 707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
+test -z "$(git ls-remote origin "refs/tags/$TAG")"
+gh pr view 106 --repo "$REPO" \
+  --json number,state,headRefOid,mergeCommit,mergedAt,labels,statusCheckRollup
+```
+
+### User-only dispatch and full rerun
+
+Only the user performs this dispatch, after merging the reviewed recovery PR:
+
+```bash
+gh workflow run release.yml \
+  --repo "$REPO" \
+  --ref main \
+  -f confirmation="$CONFIRMATION"
+
+# With no other operator dispatching concurrently, identify the new run in this
+# list and confirm its event/branch before watching it.
+gh run list --repo "$REPO" --workflow release.yml \
+  --event workflow_dispatch --branch main --limit 5 \
+  --json databaseId,url,headSha,headBranch,event,status,createdAt
+export RUN_ID=<THE_NEW_DISPATCH_RUN_ID>
+gh run view "$RUN_ID" --repo "$REPO" \
+  --json databaseId,url,event,headBranch,headSha,status,conclusion
+gh run watch "$RUN_ID" --repo "$REPO" --exit-status
+```
+
+If a transient stage fails, inspect it and rerun the **entire same run**. Do not use `--failed`, do
+not dispatch another target, and do not delete/retag an artifact:
+
+```bash
+gh run view "$RUN_ID" --repo "$REPO" --log-failed
+gh run rerun "$RUN_ID" --repo "$REPO"
+gh run watch "$RUN_ID" --repo "$REPO" --exit-status
+```
+
+A full rerun repeats preflight and reconciles partial publication. Any wrong-target/conflict error
+stops recovery for a new reviewed incident decision.
+
+### Independent public verification
+
+From an up-to-date main checkout containing the merged recovery PR, run the read-only verifier and
+save its output with the workflow run URL. The workflow deliberately uses two pinned cosign binaries:
+v3.1.5 for image signatures, SPDX, and current OCI referrers, and a separate v2.2.3 binary for the
+pinned generator's legacy `sha256-<digest>.att` SLSA attestation. The verifier checks legacy storage
+first and then current storage; it never moves or rewrites either attestation.
+
+For an independent local run, install those exact versions into separate temporary paths. Keep v3.1.5
+on `PATH` and set `SLSA_COSIGN` to v2.2.3:
+
+```bash
+export COSIGN_V3_DIR="$(mktemp -d)"
+export COSIGN_V2_DIR="$(mktemp -d)"
+GOBIN="$COSIGN_V3_DIR" go install github.com/sigstore/cosign/v3/cmd/cosign@v3.1.5
+GOBIN="$COSIGN_V2_DIR" go install github.com/sigstore/cosign/v2/cmd/cosign@v2.2.3
+export PATH="$COSIGN_V3_DIR:$PATH"
+export SLSA_COSIGN="$COSIGN_V2_DIR/cosign"
+```
+
+Then run:
+
+```bash
+hack/release-recovery.sh verify
+gh run view "$RUN_ID" --repo "$REPO" --json url,conclusion,jobs
+```
+
+The following are the core independent checks. The helper additionally checks exact Release notes,
+normalized chart content, SLSA statement contents, and a second clean-cache Go download.
+
+```bash
+# Independently prove the Git tag and Release target, separate from Go metadata.
+test "$(git ls-remote origin "refs/tags/$TAG" | awk 'NR == 1 {print $1}')" = "$RELEASE_COMMIT"
+test "$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$RELEASE_COMMIT"
+gh api "repos/$REPO/releases/tags/$TAG" | jq -e \
+  --arg sha "$RELEASE_COMMIT" --arg tag "$TAG" '
+  .target_commitish == $sha and .tag_name == $tag and .name == $tag and
+  (.draft | not) and (.prerelease | not) and .author.login == "github-actions[bot]" and
+  ([.assets[].name] | index("install.yaml") != null)'
+
+# One signed multi-arch index; latest must identify the same digest.
+export DIGEST="$(crane digest "$IMAGE:$TAG")"
+test "$(crane digest "$IMAGE:latest")" = "$DIGEST"
+crane manifest "$IMAGE@$DIGEST" | jq -e '
+  ([.manifests[] | select(.platform.os == "linux") | .platform.architecture] |
+    unique | sort) == ["amd64", "arm64"]'
+for ARCH in amd64 arm64; do
+  crane config --platform "linux/$ARCH" "$IMAGE@$DIGEST" | jq -e \
+    --arg sha "$RELEASE_COMMIT" \
+    '.config.Labels["org.opencontainers.image.revision"] == $sha'
+done
+
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/heads/main" \
+  "$IMAGE@$DIGEST"
+cosign verify-attestation --type spdxjson \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/heads/main" \
+  "$IMAGE@$DIGEST"
+# Legacy generator attestation with the separate v2.2.3 binary. The reviewed
+# helper additionally performs the deterministic v3 current-storage fallback.
+"$SLSA_COSIGN" verify-attestation --type slsaprovenance \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp \
+  '^https://github.com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@' \
+  "$IMAGE@$DIGEST"
+```
+
+SLSA's `configSource` describes the **actual recovery workflow run**, which may have a later merge
+SHA; it is not a backdated f5ba2e push event. The verifier checks that actual source plus the image
+subject digest. The full-SHA checkout assertions and the signed OCI revision labels bind the built
+image to f5ba2e. Never spoof the generator's GitHub context.
+
+Go resolution must use the public proxy and sumdb without a private/direct fallback. Require the
+requested version, exact full `Origin.Hash`, and authenticated module/content checksums. Record the
+actual `Origin.Ref`: Go may legitimately report `refs/heads/main` or another valid `refs/...` value
+for an exact tag, so do **not** require `Origin.Ref == refs/tags/v0.7.2`. The independent Git and
+GitHub checks above remain the tag-target proof. The helper repeats the download in a second clean
+module cache and compares `Sum`/`GoModSum`.
+
+```bash
+export GO_VERIFY_DIR="$(mktemp -d)"
+(
+  cd "$GO_VERIFY_DIR"
+  export GOMODCACHE="$GO_VERIFY_DIR/modcache"
+  export GOCACHE="$GO_VERIFY_DIR/buildcache"
+  GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
+    GOPRIVATE= GONOPROXY= GONOSUMDB= GOFLAGS= \
+    go mod download -json "github.com/7K-Inari/inari-agent@$TAG"
+) | tee "$GO_VERIFY_DIR/result.json" | jq -e \
+  --arg tag "$TAG" --arg sha "$RELEASE_COMMIT" '
+  .Version == $tag and
+  .Origin.Hash == $sha and
+  ((.Origin.Ref? // "") | test("^refs/.+")) and
+  ((.Sum? // "") | test("^h1:[A-Za-z0-9+/=]+$")) and
+  ((.GoModSum? // "") | test("^h1:[A-Za-z0-9+/=]+$"))'
+jq '{Version, Origin, Sum, GoModSum}' "$GO_VERIFY_DIR/result.json"
+
+# Download only; never apply this manifest to a cluster for release verification.
+export ASSET_DIR="$(mktemp -d)"
+gh release download "$TAG" --repo "$REPO" --pattern install.yaml --dir "$ASSET_DIR"
+grep -F "ghcr.io/7k-inari/inari-agent:v0.7.2" "$ASSET_DIR/install.yaml"
+
+# Verify OCI chart availability, metadata, and both rendered release images.
+export CHART_DIR="$(mktemp -d)"
+helm pull "$CHART" --version "$VERSION" --destination "$CHART_DIR"
+tar -xOf "$CHART_DIR/inari-agent-$VERSION.tgz" inari-agent/Chart.yaml |
+  grep -Fx "version: $VERSION"
+tar -xOf "$CHART_DIR/inari-agent-$VERSION.tgz" inari-agent/Chart.yaml |
+  grep -Fx "appVersion: \"$TAG\""
+test "$(helm template inari-agent "$CHART_DIR/inari-agent-$VERSION.tgz" \
+  --set image.tag="$TAG" | grep -Fc "image: \"$IMAGE:$TAG\"")" -eq 2
+```
+
+Every check must pass; a green workflow conclusion alone is insufficient. W6 remains blocked until
+this public G1 evidence is complete.
+
+### Close the incoherent Release PR after verification
+
+Only after successful independent verification, the user closes #106 **without merging** and keeps
+its branch/commit evidence intact:
+
+```bash
+export RUN_URL="$(gh run view "$RUN_ID" --repo "$REPO" --json url --jq .url)"
+gh pr close 106 --repo "$REPO" --comment \
+  "Closing without merge: release content landed on main as f5ba2e49bec00cb4cc08f554ca63424208ce578b. v0.7.2 was published and independently verified by reviewed recovery run $RUN_URL."
+```
+
+Do not add `autorelease: tagged` by hand. Future changes use the ordinary release-please PR flow and
+a later SemVer. A bad published release is handled by a forward patch release, never by deleting or
+retagging v0.7.2 or moving `latest` backward.

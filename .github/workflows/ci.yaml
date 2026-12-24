@@ -35,6 +35,8 @@ jobs:
       - run: go test ./... -coverprofile cover.out
       - run: hack/check-footprint_test.sh
       - run: hack/check-release-workflow_test.sh
+      - run: hack/release-recovery_test.sh
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9 .github/workflows/*
 
   build:
     runs-on: ubuntu-latest
