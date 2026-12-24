@@ -678,10 +678,59 @@ test_signature_and_sbom_state() {
   "
 }
 
+# Mock binaries and no-op tool requirements are invoked indirectly by the helper.
+# shellcheck disable=SC2317
+run_final_verifier_mock() (
+  local mock_storage=$1 mock_payload=$2 mock_digest=$3 mock_workflow=$4 mock_output=$5
+  legacy_cosign() {
+    if [ "$mock_storage" = legacy ]; then
+      jq -n --arg payload "$mock_payload" '{payload:$payload}'
+      return 0
+    fi
+    echo 'no matching attestations' >&2
+    return 1
+  }
+  cosign() {
+    if [ "$1" = verify ]; then
+      printf 'signature\n' >>"$mock_output.cosign3"
+      return 0
+    fi
+    if [[ "$*" == *'--type spdxjson'* ]]; then
+      printf 'sbom\n' >>"$mock_output.cosign3"
+      return 0
+    fi
+    if [[ "$*" == *'--type slsaprovenance'* ]]; then
+      printf 'slsa\n' >>"$mock_output.cosign3"
+      if [ "$mock_storage" = current ]; then
+        jq -n --arg payload "$mock_payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations: none of the attestations matched the predicate type' >&2
+      return 1
+    fi
+    return 1
+  }
+  crane() { printf '%s\n' "$mock_digest"; }
+  helm() { :; }
+  go() { :; }
+  make() { :; }
+  kustomize() { :; }
+  verify_release_identity() { :; }
+  image_state() { :; }
+  verify_go() { :; }
+  verify_manifest_and_chart() { :; }
+  SLSA_COSIGN=legacy_cosign
+  GITHUB_SHA="$mock_workflow"
+  GITHUB_OUTPUT="$mock_output.state"
+  verify_publication >"$mock_output"
+)
+
+# Mock binaries in this state matrix are invoked indirectly by the helper.
+# shellcheck disable=SC2317
 test_provenance_state() {
   local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   local workflow=1111111111111111111111111111111111111111
-  local statement payload output
+  local statement payload output state
   statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
     subject:[{name:$image,digest:{sha256:$digest}}],
     predicate:{
@@ -694,25 +743,120 @@ test_provenance_state() {
     }
   }')
   payload=$(printf '%s' "$statement" | base64 -w0)
-  output="$TEST_TMP/provenance-output"
-  (
-    cosign() {
-      jq -n --arg payload "$payload" '{payload:$payload}'
-    }
-    GITHUB_OUTPUT="$output"
-    GITHUB_SHA="$workflow"
-    provenance_state "$digest"
-  )
-  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid provenance state"
 
-  output="$TEST_TMP/provenance-missing-output"
+  # Valid legacy state is discovered by v2.2.3 without invoking v3 SLSA reads.
+  output="$TEST_TMP/provenance-legacy-output"
+  state="$TEST_TMP/provenance-legacy-v3.log"
   (
-    cosign() { echo 'no matching attestations' >&2; return 1; }
+    legacy_cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    cosign() { echo unexpected >>"$state"; return 1; }
+    SLSA_COSIGN=legacy_cosign
     GITHUB_OUTPUT="$output"
     GITHUB_SHA="$workflow"
     provenance_state "$digest"
   )
-  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing provenance state"
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid legacy provenance state"
+  [ ! -e "$state" ] || fail "legacy provenance unexpectedly used v3 SLSA discovery"
+
+  # Missing storage resumes through exactly one generator; subsequent legacy
+  # states and a complete rerun require no further generator invocation.
+  output="$TEST_TMP/provenance-generation-output"
+  state="$TEST_TMP/provenance-generation-state"
+  local generator_log="$TEST_TMP/provenance-generator.log"
+  (
+    legacy_cosign() {
+      if [ -f "$state" ]; then
+        jq -n --arg payload "$payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations' >&2
+      return 1
+    }
+    cosign() { echo 'no matching attestations: none of the attestations matched the predicate type' >&2; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+    printf 'generator\n' >>"$generator_log"
+    : >"$state"
+    provenance_state "$digest"
+    provenance_state "$digest"
+  )
+  assert_eq false "$(head -n 1 "$output" | cut -d= -f2)" "initial missing provenance state"
+  assert_eq true "$(tail -n 1 "$output" | cut -d= -f2)" "generated legacy provenance state"
+  assert_eq 1 "$(wc -l <"$generator_log")" "generator count after initial generation and rerun"
+
+  # A valid current OCI-referrers attestation is accepted only after legacy
+  # absence, preserving deterministic support for current partial/future state.
+  output="$TEST_TMP/provenance-current-output"
+  (
+    legacy_cosign() { echo 'no matching attestations' >&2; return 1; }
+    cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid current provenance state"
+
+  # Wrong subject and wrong generator identity fail closed rather than becoming
+  # a missing state that could trigger another generator mutation.
+  local wrong_payload
+  wrong_payload=$(printf '%s' "$statement" | jq '.subject[0].digest.sha256 = "0000000000000000000000000000000000000000000000000000000000000000"' | base64 -w0)
+  if (
+    legacy_cosign() { jq -n --arg payload "$wrong_payload" '{payload:$payload}'; }
+    cosign() { return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$TEST_TMP/provenance-wrong-subject-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-wrong-subject.log" 2>&1; then
+    fail "wrong-subject legacy provenance was accepted"
+  fi
+  if (
+    legacy_cosign() {
+      if [[ "$*" == *"--certificate-identity-regexp .*"* ]]; then
+        jq -n --arg payload "$payload" '{payload:$payload}'
+        return 0
+      fi
+      echo 'no matching attestations: failed to verify certificate identity' >&2
+      return 1
+    }
+    cosign() { return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$TEST_TMP/provenance-wrong-identity-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-wrong-identity.log" 2>&1; then
+    fail "wrong-identity legacy provenance was accepted"
+  fi
+
+  # The v3-only failure mode cannot silently return to the old behavior.
+  if (
+    cosign() { jq -n --arg payload "$payload" '{payload:$payload}'; }
+    GITHUB_OUTPUT="$TEST_TMP/provenance-unset-output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-unset.log" 2>&1; then
+    fail "provenance verification accepted an unset legacy cosign path"
+  fi
+
+  # Compose v3 signature/SPDX success with each SLSA storage format through the
+  # real final-verifier orchestration.
+  output="$TEST_TMP/final-verification-legacy.json"
+  run_final_verifier_mock legacy "$payload" "$digest" "$workflow" "$output"
+  grep -Fq '"result": "verified"' "$output" || fail "legacy composed final verification failed"
+  output="$TEST_TMP/final-verification-current.json"
+  run_final_verifier_mock current "$payload" "$digest" "$workflow" "$output"
+  grep -Fq '"result": "verified"' "$output" || fail "current composed final verification failed"
+  for output in "$TEST_TMP/final-verification-legacy.json" "$TEST_TMP/final-verification-current.json"; do
+    grep -Fxq signature "$output.cosign3" || fail "final verification skipped v3 signature verification"
+    grep -Fxq sbom "$output.cosign3" || fail "final verification skipped v3 SPDX verification"
+  done
+  if grep -Fxq slsa "$TEST_TMP/final-verification-legacy.json.cosign3"; then
+    fail "legacy final verification unexpectedly used v3 SLSA discovery"
+  fi
+  grep -Fxq slsa "$TEST_TMP/final-verification-current.json.cosign3" >/dev/null || fail "current final verification skipped v3 SLSA discovery"
 }
 
 test_go_independent_downloads() {

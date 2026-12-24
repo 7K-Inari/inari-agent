@@ -55,6 +55,16 @@ require_literal "$workflow" 'git archive "$SHA"'
 require_literal "$workflow" 'context: ${{ steps.release-context.outputs.path }}'
 require_literal "$workflow" "steps.image-state.outputs.exists == 'false'"
 require_literal "$workflow" 'needs.image.outputs.provenance_exists'
+require_literal "$workflow" 'cosign-release: v3.1.5'
+require_literal "$workflow" 'cosign-release: v2.2.3'
+current_cosign_install_count=$(grep -Fc 'cosign-release: v3.1.5' "$workflow")
+[ "$current_cosign_install_count" -eq 2 ] || fail "image and final verification must retain cosign v3.1.5"
+legacy_cosign_install_count=$(grep -Fc 'cosign-release: v2.2.3' "$workflow")
+[ "$legacy_cosign_install_count" -eq 2 ] || fail "image and final verification need separate legacy cosign installs"
+legacy_cosign_path_count=$(grep -Fc 'SLSA_COSIGN: ${{ runner.temp }}/cosign-v2.2.3/cosign' "$workflow")
+[ "$legacy_cosign_path_count" -eq 2 ] || fail "SLSA discovery and final verification need the legacy cosign path"
+current_cosign_path_count=$(grep -Fc 'export PATH="${{ runner.temp }}/cosign-v3.1.5:$PATH"' "$workflow")
+[ "$current_cosign_path_count" -eq 2 ] || fail "mixed verification must keep cosign v3.1.5 first on PATH"
 finalize_marker_count=$(grep -Fc 'RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}' "$workflow")
 [ "$finalize_marker_count" -eq 2 ] || fail "image and manifests need same-run finalize provenance"
 
@@ -96,6 +106,8 @@ require_literal "$runbook" 'gh pr checks "$RECOVERY_PR" --repo "$REPO" --watch'
 require_literal "$runbook" 'gh workflow run release.yml'
 require_literal "$runbook" 'hack/release-recovery.sh verify'
 require_literal "$runbook" 'Origin.Ref'
+require_literal "$runbook" 'SLSA_COSIGN'
+require_literal "$runbook" 'cosign@v2.2.3'
 require_literal "$runbook" 'refs/heads/main'
 require_literal "$runbook" 'go mod download -json'
 require_literal "$runbook" 'gh pr close 106'

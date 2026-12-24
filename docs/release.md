@@ -262,7 +262,24 @@ stops recovery for a new reviewed incident decision.
 ### Independent public verification
 
 From an up-to-date main checkout containing the merged recovery PR, run the read-only verifier and
-save its output with the workflow run URL:
+save its output with the workflow run URL. The workflow deliberately uses two pinned cosign binaries:
+v3.1.5 for image signatures, SPDX, and current OCI referrers, and a separate v2.2.3 binary for the
+pinned generator's legacy `sha256-<digest>.att` SLSA attestation. The verifier checks legacy storage
+first and then current storage; it never moves or rewrites either attestation.
+
+For an independent local run, install those exact versions into separate temporary paths. Keep v3.1.5
+on `PATH` and set `SLSA_COSIGN` to v2.2.3:
+
+```bash
+export COSIGN_V3_DIR="$(mktemp -d)"
+export COSIGN_V2_DIR="$(mktemp -d)"
+GOBIN="$COSIGN_V3_DIR" go install github.com/sigstore/cosign/v3/cmd/cosign@v3.1.5
+GOBIN="$COSIGN_V2_DIR" go install github.com/sigstore/cosign/v2/cmd/cosign@v2.2.3
+export PATH="$COSIGN_V3_DIR:$PATH"
+export SLSA_COSIGN="$COSIGN_V2_DIR/cosign"
+```
+
+Then run:
 
 ```bash
 hack/release-recovery.sh verify
@@ -302,7 +319,9 @@ cosign verify-attestation --type spdxjson \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity "https://github.com/$REPO/.github/workflows/release.yml@refs/heads/main" \
   "$IMAGE@$DIGEST"
-cosign verify-attestation --type slsaprovenance \
+# Legacy generator attestation with the separate v2.2.3 binary. The reviewed
+# helper additionally performs the deterministic v3 current-storage fallback.
+"$SLSA_COSIGN" verify-attestation --type slsaprovenance \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp \
   '^https://github.com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@' \

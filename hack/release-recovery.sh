@@ -718,38 +718,120 @@ slsa_workflow_sha() {
   gh run view "$RUN_ID" --repo "$EXPECTED_REPOSITORY" --json headSha --jq .headSha
 }
 
-provenance_state() {
-  require_commands cosign jq
-  local digest=$1 output error statements exists=false workflow_sha
+require_slsa_cosign() {
+  [ -n "${SLSA_COSIGN:-}" ] || {
+    fail "set SLSA_COSIGN to the pinned cosign v2.2.3 binary"
+    return 1
+  }
+  command -v "$SLSA_COSIGN" >/dev/null 2>&1 || {
+    fail "legacy SLSA cosign binary is not executable: $SLSA_COSIGN"
+    return 1
+  }
+}
+
+slsa_error_indicates_absence() {
+  local error=$1
+  grep -Eqi 'no matching attestations|no attestations found|attestation not found|none of the attestations matched (the )?predicate type' "$error"
+}
+
+# Return 0 for a valid statement, 2 for confirmed absence, and 1 for every
+# conflict/error. A second read with an any-identity filter distinguishes an
+# absent predicate from a present attestation with the wrong generator identity;
+# the any-identity result is never accepted as verification evidence.
+slsa_verify_with_binary() {
+  local binary=$1 digest=$2 workflow_sha=$3
+  local output error any_output any_error statements
   output=$(mktemp)
   error=$(mktemp)
-  workflow_sha=$(slsa_workflow_sha)
-  if cosign verify-attestation --type slsaprovenance \
+  any_output=$(mktemp)
+  any_error=$(mktemp)
+
+  if "$binary" verify-attestation --type slsaprovenance \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
       "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
-    statements=$(decode_slsa_output "$output")
-    validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
-    exists=true
-  elif ! grep -Eqi 'no matching attestations|no attestations found|attestation not found' "$error"; then
+    statements=$(decode_slsa_output "$output") || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "could not decode verified SLSA attestation"
+      return 1
+    }
+    validate_slsa_statements_json "$statements" "$digest" "$workflow_sha" || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      return 1
+    }
+    rm -f "$output" "$error" "$any_output" "$any_error"
+    return 0
+  fi
+
+  if "$binary" verify-attestation --type slsaprovenance \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-identity-regexp '.*' \
+      "$EXPECTED_IMAGE@$digest" >"$any_output" 2>"$any_error"; then
     cat "$error" >&2
-    fail "SLSA verification failed for an unexpected reason"
+    rm -f "$output" "$error" "$any_output" "$any_error"
+    fail "SLSA attestation exists but its generator identity does not match"
     return 1
   fi
-  rm -f "$output" "$error"
+
+  if slsa_error_indicates_absence "$error" && slsa_error_indicates_absence "$any_error"; then
+    rm -f "$output" "$error" "$any_output" "$any_error"
+    return 2
+  fi
+
+  cat "$error" "$any_error" >&2
+  rm -f "$output" "$error" "$any_output" "$any_error"
+  fail "SLSA verification failed for an unexpected reason"
+  return 1
+}
+
+# The pinned generator's cosign v2.2.3 writes legacy attestation tags, while
+# cosign v3.1.5 reads current OCI referrers. Prefer legacy deterministically,
+# then inspect current storage; never rewrite or move either representation.
+verify_slsa_mixed() {
+  local digest=$1 workflow_sha=$2 status
+  require_commands cosign jq || return 1
+  require_slsa_cosign || return 1
+
+  if slsa_verify_with_binary "$SLSA_COSIGN" "$digest" "$workflow_sha"; then
+    return 0
+  else
+    status=$?
+  fi
+  [ "$status" -eq 2 ] || return "$status"
+
+  if slsa_verify_with_binary cosign "$digest" "$workflow_sha"; then
+    return 0
+  else
+    status=$?
+  fi
+  return "$status"
+}
+
+provenance_state() {
+  local digest=$1 exists=false workflow_sha status
+  workflow_sha=$(slsa_workflow_sha)
+  if verify_slsa_mixed "$digest" "$workflow_sha"; then
+    exists=true
+  else
+    status=$?
+    [ "$status" -eq 2 ] || return "$status"
+  fi
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
 verify_slsa() {
-  local digest=$1 output statements workflow_sha
-  output=$(mktemp)
+  local digest=$1 workflow_sha status
   workflow_sha=$(slsa_workflow_sha)
-  cosign verify-attestation --type slsaprovenance \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
-    "$EXPECTED_IMAGE@$digest" >"$output"
-  statements=$(decode_slsa_output "$output")
-  validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
+  if verify_slsa_mixed "$digest" "$workflow_sha"; then
+    return 0
+  else
+    status=$?
+  fi
+  if [ "$status" -eq 2 ]; then
+    fail "SLSA provenance is missing from both legacy and current storage"
+    return 1
+  fi
+  return "$status"
 }
 
 prepare_release_artifacts() {
