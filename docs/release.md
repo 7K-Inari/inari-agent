@@ -127,10 +127,18 @@ After merging a Release PR:
 This is a fixed-purpose recovery for one reviewed fault, not a general release mechanism. PR #110
 merged as `707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9`. The squash result on main is
 `f5ba2e49bec00cb4cc08f554ca63424208ce578b` with tree
-`9286d25b5b98ff5b506853d08ec774a32c25d3fc`, but PR #106 stayed OPEN at
+`9286d25b5b98ff5b506853d08ec774a32c25d3fc`. PR #106 originally stayed OPEN at
 `da731ee0d729ee97bc3b50802507704a0abded59` with no `mergeCommit`/`mergedAt`, and no `release.yml`
 run or public v0.7.2 artifact was created. Identical trees prove content equivalence, not
 publication.
+
+The normal post-merge release-please run subsequently rewrote #106 on its mutable
+`release-please--branches--main` branch to propose the next 0.8.0 release. Its current head and
+status rollup are therefore **not** v0.7.2 evidence and are never checked out or used as recovery
+source. Original evidence remains immutable: `da731ee` has the expected tree/parent and six
+successful historical check-runs fetched directly at that exact SHA. Current #106 is checked only
+for the expected release-please branch and open/base-main/unmerged/pending state on initial
+recovery; a provenanced resume also accepts closed-unmerged state.
 
 The recovery path in `release.yml` uses only a maintainer-only `workflow_dispatch` with an exact
 confirmation phrase. It does not call release-please for recovery: release-please searches merged
@@ -223,7 +231,11 @@ test "$(git rev-parse "$RELEASE_COMMIT^{tree}")" = "$RELEASE_TREE"
 test "$(git rev-parse "$RELEASE_COMMIT^")" = 707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
 test -z "$(git ls-remote origin "refs/tags/$TAG")"
 gh pr view 106 --repo "$REPO" \
-  --json number,state,headRefOid,mergeCommit,mergedAt,labels,statusCheckRollup
+  --json number,state,baseRefName,headRefName,mergeCommit,mergedAt,labels
+# Authoritative v0.7.2 PR checks remain at the original immutable head, even
+# after release-please advances the current branch for a later version.
+gh api "repos/$REPO/commits/da731ee0d729ee97bc3b50802507704a0abded59/check-runs?per_page=100" \
+  --jq '.check_runs[] | {name,head_sha,status,conclusion,details_url}'
 ```
 
 ### User-only dispatch and full rerun
@@ -377,17 +389,24 @@ test "$(helm template inari-agent "$CHART_DIR/inari-agent-$VERSION.tgz" \
 Every check must pass; a green workflow conclusion alone is insufficient. W6 remains blocked until
 this public G1 evidence is complete.
 
-### Close the incoherent Release PR after verification
+### Preserve #106 for the next release
 
-Only after successful independent verification, the user closes #106 **without merging** and keeps
-its branch/commit evidence intact:
+After successful independent verification, #106 must remain OPEN and UNMERGED as release-please's
+normal later-release PR. It now represents 0.8.0; the original immutable v0.7.2 evidence is still
+`da731ee0d729ee97bc3b50802507704a0abded59`/`f5ba2e49bec00cb4cc08f554ca63424208ce578b`.
+Closing #106 is not a recovery-completion or G1 requirement. Confirm its state read-only:
 
 ```bash
-export RUN_URL="$(gh run view "$RUN_ID" --repo "$REPO" --json url --jq .url)"
-gh pr close 106 --repo "$REPO" --comment \
-  "Closing without merge: release content landed on main as f5ba2e49bec00cb4cc08f554ca63424208ce578b. v0.7.2 was published and independently verified by reviewed recovery run $RUN_URL."
+gh pr view 106 --repo "$REPO" \
+  --json number,state,baseRefName,headRefName,mergeCommit,mergedAt,labels | jq -e '
+    .number == 106 and .state == "OPEN" and .baseRefName == "main" and
+    .headRefName == "release-please--branches--main" and
+    .mergeCommit == null and .mergedAt == null and
+    any(.labels[]?; .name == "autorelease: pending")'
 ```
 
-Do not add `autorelease: tagged` by hand. Future changes use the ordinary release-please PR flow and
-a later SemVer. A bad published release is handled by a forward patch release, never by deleting or
-retagging v0.7.2 or moving `latest` backward.
+Do not close or merge #106, do not add `autorelease: tagged` by hand, and do not rewrite its
+branch/commit evidence. If #106 unexpectedly becomes merged or otherwise incoherent, stop for a
+separate incident decision. Future changes continue through the ordinary release-please PR flow
+and a later SemVer. A bad published release is handled by a forward patch release, never by
+deleting or retagging v0.7.2 or moving `latest` backward.

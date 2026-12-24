@@ -110,8 +110,12 @@ require_literal "$runbook" 'SLSA_COSIGN'
 require_literal "$runbook" 'cosign@v2.2.3'
 require_literal "$runbook" 'refs/heads/main'
 require_literal "$runbook" 'go mod download -json'
-require_literal "$runbook" 'gh pr close 106'
+require_literal "$runbook" 'Preserve #106 for the next release'
+require_literal "$runbook" 'gh pr view 106'
 require_literal "$runbook" 'The user—not the agent—must merge'
+if grep -Eq 'gh[[:space:]]+pr[[:space:]]+close[[:space:]]+106' "$runbook"; then
+  fail "recovery runbook must preserve #106 for the normal later release"
+fi
 if grep -Eq '^[[:space:]]*gh pr checks.*--required' "$runbook"; then
   fail "runbook must watch all checks, not a possibly empty required-check set"
 fi

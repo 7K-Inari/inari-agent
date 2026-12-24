@@ -57,15 +57,28 @@ source_pr_json() {
 }
 
 release_pr_json() {
-  jq -n --argjson checks "$(six_checks_json)" '{
+  jq -n '{
     number:106,
     state:"OPEN",
     baseRefName:"main",
+    headRefName:"release-please--branches--main",
     headRefOid:"da731ee0d729ee97bc3b50802507704a0abded59",
     mergeCommit:null,
     mergedAt:null,
     labels:[{name:"autorelease: pending"}],
-    statusCheckRollup:$checks
+    statusCheckRollup:[]
+  }'
+}
+
+original_release_check_runs_json() {
+  six_checks_json | jq --arg head "$EXPECTED_RELEASE_PR_HEAD" '{
+    total_count:6,
+    check_runs:[.[] | {
+      name:.name,
+      head_sha:$head,
+      status:(.status | ascii_downcase),
+      conclusion:(.conclusion | ascii_downcase)
+    }]
   }'
 }
 
@@ -163,6 +176,30 @@ assert_release_commit_without_main() (
   assert_release_commit
 )
 
+assert_release_commit_with_bad_original_tree() (
+  write_changelog
+  git() {
+    if [ "$*" = "rev-parse ${EXPECTED_RELEASE_PR_HEAD}^{tree}" ]; then
+      printf '%s\n' 0000000000000000000000000000000000000000
+      return 0
+    fi
+    mock_release_commit_git "$@"
+  }
+  assert_release_commit
+)
+
+assert_release_commit_with_bad_original_parent() (
+  write_changelog
+  git() {
+    if [ "$*" = "show -s --format=%P ${EXPECTED_RELEASE_PR_HEAD}" ]; then
+      printf '%s\n' 0000000000000000000000000000000000000000
+      return 0
+    fi
+    mock_release_commit_git "$@"
+  }
+  assert_release_commit
+)
+
 test_authorization() {
   local output="$TEST_TMP/authorization.out"
   (
@@ -215,7 +252,8 @@ test_authorization() {
 
 test_pr_evidence() {
   validate_source_pr_json "$(source_pr_json)"
-  validate_release_pr_json "$(release_pr_json)" false true
+  validate_release_pr_json "$(release_pr_json)" false
+  validate_original_release_checks_json "$(original_release_check_runs_json)"
 
   local missing_check
   missing_check=$(source_pr_json | jq 'del(.statusCheckRollup[] | select(.name == "kind-e2e"))')
@@ -227,13 +265,35 @@ test_pr_evidence() {
 
   local merged_release_pr
   merged_release_pr=$(release_pr_json | jq '.state = "MERGED" | .mergeCommit = {oid:"f5ba2e49bec00cb4cc08f554ca63424208ce578b"} | .mergedAt = "now"')
-  expect_failure "release PR must remain unmerged" validate_release_pr_json "$merged_release_pr" false true
+  expect_failure "release PR must remain unmerged" validate_release_pr_json "$merged_release_pr" false
+  expect_failure "merged release PR must remain invalid on resume" validate_release_pr_json "$merged_release_pr" true
 
+  # The current release-please head is mutable later-release state. Neither its
+  # SHA nor its empty rollup is evidence for the fixed v0.7.2 release.
   local changed_head
   changed_head=$(release_pr_json | jq '.headRefOid = "1111111111111111111111111111111111111111"')
-  expect_failure "initial release PR head is pinned" validate_release_pr_json "$changed_head" false true
-  expect_failure "resume head movement needs association" validate_release_pr_json "$changed_head" true false
-  validate_release_pr_json "$changed_head" true true
+  validate_release_pr_json "$changed_head" false
+  validate_release_pr_json "$changed_head" true
+
+  local closed_resume
+  closed_resume=$(jq '.state = "CLOSED"' <<<"$changed_head")
+  expect_failure "initial release PR must be open" validate_release_pr_json "$closed_resume" false
+  validate_release_pr_json "$closed_resume" true
+
+  local wrong_branch
+  wrong_branch=$(release_pr_json | jq '.headRefName = "arbitrary-source"')
+  expect_failure "current PR must remain on release-please branch" validate_release_pr_json "$wrong_branch" false
+
+  local historical_checks
+  historical_checks=$(original_release_check_runs_json)
+  expect_failure "original head missing historical kind-e2e" validate_original_release_checks_json \
+    "$(jq 'del(.check_runs[] | select(.name == "kind-e2e"))' <<<"$historical_checks")"
+  expect_failure "original head wrong historical check conclusion" validate_original_release_checks_json \
+    "$(jq '(.check_runs[] | select(.name == "test") | .conclusion) = "failure"' <<<"$historical_checks")"
+  expect_failure "historical check from another head is not evidence" validate_original_release_checks_json \
+    "$(jq '(.check_runs[] | select(.name == "lint") | .head_sha) = "0000000000000000000000000000000000000000"' <<<"$historical_checks")"
+  expect_failure "duplicate historical check is ambiguous" validate_original_release_checks_json \
+    "$(jq '.check_runs += [.check_runs[] | select(.name == "build")]' <<<"$historical_checks")"
 }
 
 test_notes_and_release_validation() {
@@ -478,7 +538,7 @@ test_immutable_checkout() {
 }
 
 export TEST_TMP
-export -f source_pr_json release_pr_json six_checks_json valid_tag_json valid_release_json
+export -f source_pr_json release_pr_json six_checks_json original_release_check_runs_json valid_tag_json valid_release_json
 
 test_extended_contract_surface() {
   declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
@@ -493,6 +553,8 @@ test_extended_contract_surface() {
 test_preflight_conflict_guards() {
   assert_release_commit_with_mock
   expect_failure "rewritten main loses release containment" assert_release_commit_without_main
+  expect_failure "original release PR tree is immutable" assert_release_commit_with_bad_original_tree
+  expect_failure "original release PR parent is immutable" assert_release_commit_with_bad_original_parent
 
   expect_failure "existing Release requires recovery history" bash -c "
     source '$HELPER'
@@ -519,8 +581,9 @@ test_preflight_conflict_guards() {
   "
 
   # After this run's finalize-release succeeds, its exact Release is valid
-  # same-run state, not an unexplained preexisting artifact. The deliberately
-  # failing prior-history stub proves that path is not consulted.
+  # same-run state, not an unexplained preexisting artifact. A rewritten current
+  # head and empty old-commit PR association must not affect original evidence.
+  # The deliberately failing prior-history stub proves that path is not consulted.
   bash -c "
     source '$HELPER'
     assert_dispatch_authorized() { :; }
@@ -529,8 +592,10 @@ test_preflight_conflict_guards() {
     gh() {
       case \"\$*\" in
         'pr view 110 '*) source_pr_json ;;
-        'pr view 106 '*) release_pr_json ;;
+        'pr view 106 '*) release_pr_json | jq '.headRefOid = \"1111111111111111111111111111111111111111\"' ;;
         'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        'api repos/7K-Inari/inari-agent/commits/da731ee0d729ee97bc3b50802507704a0abded59/check-runs?per_page=100') original_release_check_runs_json ;;
+        'api repos/7K-Inari/inari-agent/commits/da731ee0d729ee97bc3b50802507704a0abded59/pulls') echo '[]' ;;
         *) return 1 ;;
       esac
     }
@@ -547,6 +612,37 @@ test_preflight_conflict_guards() {
     RECOVERY_FINALIZED=success
     preflight
   " || fail "same-run finalized Release was rejected without prior history"
+
+  # A genuinely preexisting Release still needs prior recovery provenance. A
+  # closed-unmerged current PR is resumable, while historical da731ee check-runs
+  # remain authoritative and its empty commit association is never consulted.
+  bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json | jq '.state = \"CLOSED\" | .headRefOid = \"1111111111111111111111111111111111111111\"' ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        'api repos/7K-Inari/inari-agent/commits/da731ee0d729ee97bc3b50802507704a0abded59/check-runs?per_page=100') original_release_check_runs_json ;;
+        'api repos/7K-Inari/inari-agent/commits/da731ee0d729ee97bc3b50802507704a0abded59/pulls') echo '[]' ;;
+        *) return 1 ;;
+      esac
+    }
+    refresh_release_state() {
+      TAG_EXISTS=true
+      RELEASE_EXISTS=true
+      TAG_JSON=\$(valid_tag_json)
+      RELEASE_JSON=\$(valid_release_json)
+    }
+    assert_current_release_valid() { :; }
+    prior_recovery_attempt() { return 0; }
+    assert_no_newer_stable_release() { :; }
+    assert_no_orphaned_artifacts() { :; }
+    preflight
+  " || fail "closed-unmerged resume with provenance and historical checks was rejected"
 
   expect_failure "newer stable release blocks latest recovery" bash -c "
     source '$HELPER'
