@@ -588,21 +588,66 @@ signature_state() {
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
+validate_sbom_statements_json() {
+  local statements=$1 digest=$2
+  jq -e \
+    --arg image "$EXPECTED_IMAGE" \
+    --arg digest "${digest#sha256:}" \
+    --arg predicate 'https://spdx.dev/Document' '
+    any(.[];
+      (any(.subject[]?; .name == $image and .digest.sha256 == $digest)) and
+      .predicateType == $predicate
+    )
+  ' <<<"$statements" >/dev/null || {
+    fail "SBOM attestation does not bind the released image digest and SPDX predicate"
+    return 1
+  }
+}
+
 sbom_state() {
-  require_commands cosign
-  local digest=$1 exists=false error
+  require_commands cosign jq
+  local digest=$1 exists=false output error any_output any_error statements
+  output=$(mktemp)
   error=$(mktemp)
+  any_output=$(mktemp)
+  any_error=$(mktemp)
+
   if cosign verify-attestation --type spdxjson \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity "$RELEASE_WORKFLOW_IDENTITY" \
-      "$EXPECTED_IMAGE@$digest" >/dev/null 2>"$error"; then
+      "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
+    statements=$(decode_attestation_output "$output") || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "could not decode verified SBOM attestation"
+      return 1
+    }
+    validate_sbom_statements_json "$statements" "$digest" || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      return 1
+    }
     exists=true
-  elif ! grep -Eqi 'no matching attestations|no attestations found|attestation not found' "$error"; then
-    cat "$error" >&2
-    fail "SBOM attestation verification failed for an unexpected reason"
-    return 1
+  else
+    # An any-identity success proves a conflicting SBOM exists; it is never
+    # accepted as release evidence. Only matching absence errors from both
+    # identity filters confirm that generation is safe.
+    if cosign verify-attestation --type spdxjson \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-identity-regexp '.*' \
+        "$EXPECTED_IMAGE@$digest" >"$any_output" 2>"$any_error"; then
+      cat "$error" >&2
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "SBOM attestation exists but its release workflow identity does not match"
+      return 1
+    fi
+    if ! attestation_error_indicates_absence "$error" ||
+        ! attestation_error_indicates_absence "$any_error"; then
+      cat "$error" "$any_error" >&2
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "SBOM attestation verification failed for an unexpected reason"
+      return 1
+    fi
   fi
-  rm -f "$error"
+  rm -f "$output" "$error" "$any_output" "$any_error"
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
@@ -707,7 +752,7 @@ normal_release_outputs() {
   } >>"$output"
 }
 
-decode_slsa_output() {
+decode_attestation_output() {
   local output=$1
   jq -R -s '
     [scan("\"payload\"\\s*:\\s*\"([^\"]+)\"") |
@@ -738,7 +783,7 @@ require_slsa_cosign() {
   }
 }
 
-slsa_error_indicates_absence() {
+attestation_error_indicates_absence() {
   local error=$1
   grep -Eqi 'no matching attestations|no attestations found|attestation not found|none of the attestations matched (the )?predicate type' "$error"
 }
@@ -759,7 +804,7 @@ slsa_verify_with_binary() {
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
       "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
-    statements=$(decode_slsa_output "$output") || {
+    statements=$(decode_attestation_output "$output") || {
       rm -f "$output" "$error" "$any_output" "$any_error"
       fail "could not decode verified SLSA attestation"
       return 1
@@ -782,7 +827,7 @@ slsa_verify_with_binary() {
     return 1
   fi
 
-  if slsa_error_indicates_absence "$error" && slsa_error_indicates_absence "$any_error"; then
+  if attestation_error_indicates_absence "$error" && attestation_error_indicates_absence "$any_error"; then
     rm -f "$output" "$error" "$any_output" "$any_error"
     return 2
   fi

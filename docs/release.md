@@ -271,6 +271,22 @@ gh run watch "$RUN_ID" --repo "$REPO" --exit-status
 A full rerun repeats preflight and reconciles partial publication. Any wrong-target/conflict error
 stops recovery for a new reviewed incident decision.
 
+### Deterministic correction after partial publication
+
+Run `51647384729` created the exact v0.7.2 tag/Release and signed multi-arch image, then failed
+deterministically at SBOM inspection because cosign's signature-only predicate-mismatch response
+was misclassified as an unexpected error. SBOM/SLSA generation and manifests/chart reconciliation
+did not complete. This is partial publication, not successful G1 verification.
+
+A same-run full rerun is only for transient failures with unchanged automation: its immutable
+recovery-tools checkout cannot acquire a helper fix. A deterministic correction requires a new
+reviewed forward PR with exact-head CI and same-head maintainer/admin approval. After the USER merges
+it, the USER makes a **new** explicit fixed-target `workflow_dispatch` on the new `main`; the earlier
+run supplies recovery provenance. Do not use the initial-only no-tag assertion for this resume—the
+existing tag, Release, image, and signature must match the fixed evidence and are reused, while only
+missing stages reconcile. There is no hidden retry, new target, manual tag, artifact deletion, image
+rebuild/repush, or duplicate attestation.
+
 ### Independent public verification
 
 From an up-to-date main checkout containing the merged recovery PR, run the read-only verifier and
