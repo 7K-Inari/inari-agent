@@ -13,6 +13,7 @@ readonly EXPECTED_TAG=v0.7.2
 readonly EXPECTED_CONFIRMATION="PUBLISH v0.7.2 AT $EXPECTED_RELEASE_COMMIT"
 readonly EXPECTED_IMAGE=ghcr.io/7k-inari/inari-agent
 readonly EXPECTED_CHART=oci://ghcr.io/7k-inari/charts/inari-agent
+readonly EXPECTED_CHART_REPOSITORY=oci://ghcr.io/7k-inari/charts
 readonly EXPECTED_MODULE=github.com/7K-Inari/inari-agent
 readonly RELEASE_WORKFLOW_IDENTITY="https://github.com/$EXPECTED_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
 readonly SLSA_GENERATOR_PATH=.github/workflows/generator_container_slsa3.yml
@@ -303,10 +304,18 @@ package_tag_present() {
   local package_name=$1 tag=$2 output status
   output=$(mktemp)
   if api_optional "orgs/7K-Inari/packages/container/$package_name/versions?per_page=100" "$output"; then
-    jq -e --arg tag "$tag" '
+    if jq -e --arg tag "$tag" '
       any(.[]?; .metadata.container.tags[]? == $tag)
-    ' "$output" >/dev/null
-    status=$?
+    ' "$output" >/dev/null; then
+      status=0
+    else
+      status=$?
+      if [ "$status" -eq 1 ]; then
+        status=2
+      else
+        status=1
+      fi
+    fi
     rm -f "$output"
     return "$status"
   fi
@@ -316,10 +325,15 @@ package_tag_present() {
 }
 
 assert_no_orphaned_artifacts() {
-  local present
+  local present status
   if package_tag_present inari-agent "$EXPECTED_TAG"; then
     present=true
   else
+    status=$?
+    [ "$status" -eq 2 ] || {
+      fail "could not inventory GHCR package state"
+      return 1
+    }
     present=false
   fi
   if [ "$present" = true ] && [ "$RELEASE_EXISTS" != true ]; then
@@ -327,9 +341,15 @@ assert_no_orphaned_artifacts() {
     return 1
   fi
 
-  present=false
   if package_tag_present charts%2Finari-agent "$EXPECTED_VERSION"; then
     present=true
+  else
+    status=$?
+    [ "$status" -eq 2 ] || {
+      fail "could not inventory OCI chart package state"
+      return 1
+    }
+    present=false
   fi
   if [ "$present" = true ] && [ "$RELEASE_EXISTS" != true ]; then
     fail "stable OCI chart exists without a valid Release"
@@ -613,9 +633,243 @@ verify_go() {
   jq '{Version, Origin, Sum, GoModSum}' "$first"
 }
 
+decode_slsa_output() {
+  local output=$1
+  jq -R -s '
+    [scan("\"payload\"\\s*:\\s*\"([^\"]+)\"") |
+      .[0] | @base64d | fromjson]
+  ' "$output"
+}
+
+slsa_workflow_sha() {
+  if [ -n "${GITHUB_SHA:-}" ]; then
+    printf '%s\n' "$GITHUB_SHA"
+    return 0
+  fi
+  [ -n "${RUN_ID:-}" ] || {
+    fail "set RUN_ID to verify the actual recovery workflow source"
+    return 1
+  }
+  gh run view "$RUN_ID" --repo "$EXPECTED_REPOSITORY" --json headSha --jq .headSha
+}
+
+provenance_state() {
+  require_commands cosign jq
+  local digest=$1 output error statements exists=false workflow_sha
+  output=$(mktemp)
+  error=$(mktemp)
+  workflow_sha=$(slsa_workflow_sha)
+  if cosign verify-attestation --type slsaprovenance \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      --certificate-identity-regexp "^$SLSA_GENERATOR_IDENTITY@" \
+      "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
+    statements=$(decode_slsa_output "$output")
+    validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
+    exists=true
+  elif ! grep -Eqi 'no matching attestations|no attestations found|attestation not found' "$error"; then
+    cat "$error" >&2
+    fail "SLSA verification failed for an unexpected reason"
+    return 1
+  fi
+  rm -f "$output" "$error"
+  echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
+}
+
+verify_slsa() {
+  local digest=$1 output statements workflow_sha
+  output=$(mktemp)
+  workflow_sha=$(slsa_workflow_sha)
+  cosign verify-attestation --type slsaprovenance \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity-regexp "^$SLSA_GENERATOR_IDENTITY@" \
+    "$EXPECTED_IMAGE@$digest" >"$output"
+  statements=$(decode_slsa_output "$output")
+  validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
+}
+
+prepare_release_artifacts() {
+  require_commands git make kustomize helm jq
+  local actual_tree
+  actual_tree=$(git rev-parse "$EXPECTED_RELEASE_COMMIT^{tree}")
+  [ "$actual_tree" = "$EXPECTED_RELEASE_TREE" ] || {
+    fail "artifact source tree mismatch: $actual_tree"
+    return 1
+  }
+
+  RECOVERY_ARTIFACT_DIR=$(mktemp -d)
+  local source="$RECOVERY_ARTIFACT_DIR/source"
+  mkdir -p "$source"
+  git archive "$EXPECTED_RELEASE_COMMIT" | tar -x -C "$source"
+  make -C "$source" manifests
+  sed -i "s|ghcr.io/7k-inari/inari-agent:latest|$EXPECTED_IMAGE:$EXPECTED_TAG|" "$source/dist/install.yaml"
+  "$source/hack/check-footprint.sh" --manifest "$source/dist/install.yaml"
+  sed -i "s/^version:.*/version: $EXPECTED_VERSION/" "$source/charts/inari-agent/Chart.yaml"
+  sed -i "s/^appVersion:.*/appVersion: \"$EXPECTED_TAG\"/" "$source/charts/inari-agent/Chart.yaml"
+  helm package "$source/charts/inari-agent" -d "$RECOVERY_ARTIFACT_DIR"
+
+  EXPECTED_INSTALL="$source/dist/install.yaml"
+  EXPECTED_CHART_TGZ="$RECOVERY_ARTIFACT_DIR/inari-agent-$EXPECTED_VERSION.tgz"
+  EXPECTED_NOTES="$RECOVERY_ARTIFACT_DIR/notes.md"
+  extract_release_notes "$source/CHANGELOG.md" >"$EXPECTED_NOTES"
+}
+
+reconcile_install_asset() {
+  require_commands gh
+  local work error
+  work=$(mktemp -d)
+  error=$(mktemp)
+  if gh release download "$EXPECTED_TAG" --repo "$EXPECTED_REPOSITORY" \
+      --pattern install.yaml --dir "$work" 2>"$error"; then
+    cmp -s "$EXPECTED_INSTALL" "$work/install.yaml" || {
+      fail "existing install.yaml differs from the immutable release render; refusing to clobber"
+      return 1
+    }
+    rm -f "$error"
+    return 0
+  fi
+  if ! grep -Eqi 'no assets match|no matching assets|not found|404' "$error"; then
+    cat "$error" >&2
+    fail "could not inspect install.yaml Release asset"
+    return 1
+  fi
+  rm -f "$error"
+  gh release upload "$EXPECTED_TAG" "$EXPECTED_INSTALL" --repo "$EXPECTED_REPOSITORY"
+}
+
+chart_normalized_equal() {
+  local expected=$1 remote=$2 work
+  work=$(mktemp -d)
+  mkdir -p "$work/expected" "$work/remote"
+  tar -xzf "$expected" -C "$work/expected"
+  tar -xzf "$remote" -C "$work/remote"
+  diff -r "$work/expected/inari-agent" "$work/remote/inari-agent" >/dev/null
+}
+
+validate_chart_archive() {
+  local archive=$1 rendered count
+  helm lint "$archive"
+  rendered=$(helm template inari-agent "$archive" --set image.tag="$EXPECTED_TAG")
+  count=$(grep -Fc "image: \"$EXPECTED_IMAGE:$EXPECTED_TAG\"" <<<"$rendered" || true)
+  [ "$count" -eq 2 ] || {
+    fail "chart must render agent and tunnel-agent with $EXPECTED_TAG"
+    return 1
+  }
+}
+
+reconcile_chart() {
+  require_commands helm
+  local work remote error
+  work=$(mktemp -d)
+  error=$(mktemp)
+  remote="$work/inari-agent-$EXPECTED_VERSION.tgz"
+  if helm pull "$EXPECTED_CHART" --version "$EXPECTED_VERSION" --destination "$work" 2>"$error"; then
+    chart_normalized_equal "$EXPECTED_CHART_TGZ" "$remote" || {
+      fail "existing OCI chart differs from the immutable release package; refusing to overwrite"
+      return 1
+    }
+    validate_chart_archive "$remote"
+    rm -f "$error"
+    return 0
+  fi
+  if ! grep -Eqi 'not found|404|manifest[ _]unknown|name[ _]unknown' "$error"; then
+    cat "$error" >&2
+    fail "could not inspect OCI chart state"
+    return 1
+  fi
+  rm -f "$error"
+  validate_chart_archive "$EXPECTED_CHART_TGZ"
+  printf '%s' "${GH_TOKEN:-${GITHUB_TOKEN:-}}" |
+    helm registry login ghcr.io -u "${GITHUB_ACTOR:-github-actions[bot]}" --password-stdin
+  helm push "$EXPECTED_CHART_TGZ" "$EXPECTED_CHART_REPOSITORY"
+}
+
+reconcile_manifests() {
+  preflight
+  prepare_release_artifacts
+  reconcile_install_asset
+  reconcile_chart
+}
+
+verify_release_identity() {
+  require_commands gh git jq
+  local remote_sha tag_json release_json notes_file
+  remote_sha=$(git ls-remote origin "refs/tags/$EXPECTED_TAG" | awk 'NR == 1 {print $1}')
+  [ "$remote_sha" = "$EXPECTED_RELEASE_COMMIT" ] || {
+    fail "public Git tag does not peel to $EXPECTED_RELEASE_COMMIT"
+    return 1
+  }
+  tag_json=$(gh api "repos/$EXPECTED_REPOSITORY/git/ref/tags/$EXPECTED_TAG")
+  release_json=$(gh api "repos/$EXPECTED_REPOSITORY/releases/tags/$EXPECTED_TAG")
+  notes_file=$(mktemp)
+  git show "$EXPECTED_RELEASE_COMMIT:CHANGELOG.md" >"$notes_file.changelog"
+  extract_release_notes "$notes_file.changelog" >"$notes_file"
+  validate_remote_release_json "$tag_json" "$release_json" "$notes_file"
+  jq -e 'any(.assets[]?; .name == "install.yaml")' <<<"$release_json" >/dev/null || {
+    fail "GitHub Release is missing install.yaml"
+    return 1
+  }
+  gh api repos/$EXPECTED_REPOSITORY/releases/latest |
+    jq -e --arg tag "$EXPECTED_TAG" '.tag_name == $tag' >/dev/null || {
+      fail "v0.7.2 is not the public latest Release"
+      return 1
+    }
+}
+
+verify_manifest_and_chart() {
+  require_commands gh helm
+  prepare_release_artifacts
+  local work remote rendered
+  work=$(mktemp -d)
+  gh release download "$EXPECTED_TAG" --repo "$EXPECTED_REPOSITORY" \
+    --pattern install.yaml --dir "$work"
+  cmp -s "$EXPECTED_INSTALL" "$work/install.yaml" || {
+    fail "public install.yaml differs from the immutable release render"
+    return 1
+  }
+  remote="$work/inari-agent-$EXPECTED_VERSION.tgz"
+  helm pull "$EXPECTED_CHART" --version "$EXPECTED_VERSION" --destination "$work"
+  chart_normalized_equal "$EXPECTED_CHART_TGZ" "$remote" || {
+    fail "public OCI chart differs from the immutable release package"
+    return 1
+  }
+  validate_chart_archive "$remote"
+}
+
+verify_publication() {
+  require_commands gh git jq crane cosign helm go make kustomize
+  local digest run_url
+  verify_release_identity
+  image_state >/dev/null
+  digest=$(crane digest "$EXPECTED_IMAGE:$EXPECTED_TAG")
+  cosign verify \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity "$RELEASE_WORKFLOW_IDENTITY" \
+    "$EXPECTED_IMAGE@$digest"
+  cosign verify-attestation --type spdxjson \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity "$RELEASE_WORKFLOW_IDENTITY" \
+    "$EXPECTED_IMAGE@$digest"
+  verify_slsa "$digest"
+  verify_go
+  verify_manifest_and_chart
+  run_url="https://github.com/$EXPECTED_REPOSITORY/releases/tag/$EXPECTED_TAG"
+  if [ -n "${RUN_ID:-}" ]; then
+    run_url="https://github.com/$EXPECTED_REPOSITORY/actions/runs/$RUN_ID"
+  fi
+  jq -n \
+    --arg repository "$EXPECTED_REPOSITORY" \
+    --arg tag "$EXPECTED_TAG" \
+    --arg commit "$EXPECTED_RELEASE_COMMIT" \
+    --arg tree "$EXPECTED_RELEASE_TREE" \
+    --arg image "$EXPECTED_IMAGE@$digest" \
+    --arg chart "$EXPECTED_CHART:$EXPECTED_VERSION" \
+    --arg run "$run_url" \
+    '{result:"verified",repository:$repository,tag:$tag,commit:$commit,tree:$tree,image:$image,chart:$chart,run:$run}'
+}
+
 usage() {
   cat >&2 <<'EOF'
-usage: hack/release-recovery.sh <preflight|finalize-release|image-state|verify>
+usage: hack/release-recovery.sh <preflight|finalize-release|image-state|signature-state|sbom-state|provenance-state|reconcile-manifests|verify>
 Only the fixed, reviewed v0.7.2 recovery target is supported.
 EOF
 }
@@ -625,10 +879,20 @@ main() {
     preflight) preflight ;;
     finalize-release) ensure_release ;;
     image-state) image_state ;;
-    verify)
-      fail "public verification requires the complete artifact set; workflow wiring is not present"
-      return 1
+    signature-state)
+      [ $# -eq 2 ] || { usage; return 1; }
+      signature_state "$2"
       ;;
+    sbom-state)
+      [ $# -eq 2 ] || { usage; return 1; }
+      sbom_state "$2"
+      ;;
+    provenance-state)
+      [ $# -eq 2 ] || { usage; return 1; }
+      provenance_state "$2"
+      ;;
+    reconcile-manifests) reconcile_manifests ;;
+    verify) verify_publication ;;
     *)
       usage
       return 1

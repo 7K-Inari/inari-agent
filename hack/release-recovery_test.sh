@@ -385,7 +385,330 @@ test_immutable_checkout() {
   "
 }
 
+export TEST_TMP
+export -f source_pr_json release_pr_json six_checks_json valid_tag_json valid_release_json
+
+test_extended_contract_surface() {
+  declare -F provenance_state >/dev/null || fail "provenance_state is not implemented"
+  declare -F reconcile_install_asset >/dev/null || fail "reconcile_install_asset is not implemented"
+  declare -F reconcile_chart >/dev/null || fail "reconcile_chart is not implemented"
+  declare -F reconcile_manifests >/dev/null || fail "reconcile_manifests is not implemented"
+  declare -F verify_publication >/dev/null || fail "verify_publication is not implemented"
+}
+
+test_preflight_conflict_guards() {
+  # The actual immutable release evidence remains readable in this checkout.
+  assert_release_commit
+
+  expect_failure "rewritten main loses release containment" bash -c "
+    source '$HELPER'
+    REAL_GIT=\$(command -v git)
+    git() {
+      if [ \"\$1\" = merge-base ]; then return 1; fi
+      \"\$REAL_GIT\" \"\$@\"
+    }
+    assert_release_commit
+  "
+
+  expect_failure "existing Release requires recovery history" bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    source_pr=\$(cat /dev/null)
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        *) return 1 ;;
+      esac
+    }
+    refresh_release_state() {
+      TAG_EXISTS=true
+      RELEASE_EXISTS=true
+      TAG_JSON=\$(valid_tag_json)
+      RELEASE_JSON=\$(valid_release_json)
+    }
+    prior_recovery_attempt() { return 1; }
+    preflight
+  "
+
+  expect_failure "newer stable release blocks latest recovery" bash -c "
+    source '$HELPER'
+    gh() { echo '[{\"tag_name\":\"v0.7.3\",\"draft\":false,\"prerelease\":false}]'; }
+    assert_no_newer_stable_release
+  "
+
+  expect_failure "orphan image is rejected" bash -c "
+    source '$HELPER'
+    RELEASE_EXISTS=false
+    package_tag_present() { return 0; }
+    assert_no_orphaned_artifacts
+  "
+
+  expect_failure "package API errors are not absence" bash -c "
+    source '$HELPER'
+    RELEASE_EXISTS=false
+    package_tag_present() { return 1; }
+    assert_no_orphaned_artifacts
+  "
+
+  expect_failure "original commit workflow run requires review" bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":1}' ;;
+        *) return 1 ;;
+      esac
+    }
+    preflight
+  "
+}
+
+test_signature_and_sbom_state() {
+  local output="$TEST_TMP/signature-output"
+  (
+    cosign() { return 0; }
+    GITHUB_OUTPUT="$output"
+    signature_state sha256:abc
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid signature state"
+
+  output="$TEST_TMP/signature-missing-output"
+  (
+    cosign() { echo 'no matching signatures' >&2; return 1; }
+    GITHUB_OUTPUT="$output"
+    signature_state sha256:abc
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing signature state"
+
+  output="$TEST_TMP/sbom-output"
+  (
+    cosign() { echo 'no matching attestations' >&2; return 1; }
+    GITHUB_OUTPUT="$output"
+    sbom_state sha256:abc
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing SBOM state"
+
+  expect_failure "unexpected signature error" bash -c "
+    source '$HELPER'
+    cosign() { echo 'registry unavailable' >&2; return 1; }
+    GITHUB_OUTPUT='$TEST_TMP/unexpected-signature-output'
+    signature_state sha256:abc
+  "
+}
+
+test_provenance_state() {
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local workflow=1111111111111111111111111111111111111111
+  local statement payload output
+  statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{
+      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      invocation:{configSource:{
+        uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
+        digest:{sha1:$workflow},
+        entryPoint:".github/workflows/release.yml"
+      }}
+    }
+  }')
+  payload=$(printf '%s' "$statement" | base64 -w0)
+  output="$TEST_TMP/provenance-output"
+  (
+    cosign() {
+      jq -n --arg payload "$payload" '{payload:$payload}'
+    }
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid provenance state"
+
+  output="$TEST_TMP/provenance-missing-output"
+  (
+    cosign() { echo 'no matching attestations' >&2; return 1; }
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing provenance state"
+}
+
+test_go_independent_downloads() {
+  local log="$TEST_TMP/go-download.log"
+  (
+    go() {
+      local count=0
+      [ ! -f "$log.count" ] || count=$(cat "$log.count")
+      count=$((count + 1))
+      echo "$count" >"$log.count"
+      echo "$GOMODCACHE" >>"$log"
+      valid_go_download_json | jq '.Origin.Ref = "refs/heads/main"'
+    }
+    verify_go >"$TEST_TMP/go-verification-record.json"
+  )
+  assert_eq 2 "$(wc -l <"$log")" "independent Go download count"
+  assert_eq 2 "$(sort -u "$log" | wc -l)" "isolated Go module caches"
+  assert_file_contains "$TEST_TMP/go-verification-record.json" 'refs/heads/main'
+}
+
+make_chart_archive() {
+  local base=$1 archive=$2 text=$3
+  mkdir -p "$base/inari-agent/templates"
+  printf '%s\n' "$text" >"$base/inari-agent/Chart.yaml"
+  echo 'kind: Deployment' >"$base/inari-agent/templates/deployment.yaml"
+  tar -C "$base" -czf "$archive" inari-agent
+}
+
+test_install_asset_reconciliation() {
+  local state="$TEST_TMP/install-identical"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  (
+    EXPECTED_INSTALL="$state/install.yaml"
+    gh() {
+      if [ "$1 $2" = 'release download' ]; then
+        local dir
+        while [ $# -gt 0 ]; do
+          if [ "$1" = --dir ]; then dir=$2; break; fi
+          shift
+        done
+        cp "$EXPECTED_INSTALL" "$dir/install.yaml"
+        return 0
+      fi
+      if [ "$1 $2" = 'release upload' ]; then
+        echo upload >>"$state/mutations.log"
+        return 1
+      fi
+      return 1
+    }
+    reconcile_install_asset
+  )
+  [ ! -e "$state/mutations.log" ] || fail "identical install asset was overwritten"
+
+  state="$TEST_TMP/install-absent"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  (
+    EXPECTED_INSTALL="$state/install.yaml"
+    gh() {
+      if [ "$1 $2" = 'release download' ]; then
+        echo 'no assets match' >&2
+        return 1
+      fi
+      if [ "$1 $2" = 'release upload' ]; then
+        printf '%s\n' "$*" >>"$state/mutations.log"
+        return 0
+      fi
+      return 1
+    }
+    reconcile_install_asset
+  )
+  assert_eq 1 "$(wc -l <"$state/mutations.log")" "missing install upload count"
+  if grep -Fq -- --clobber "$state/mutations.log"; then fail "install upload used clobber"; fi
+
+  state="$TEST_TMP/install-conflict"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  expect_failure "different install asset is immutable" bash -c "
+    source '$HELPER'
+    EXPECTED_INSTALL='$state/install.yaml'
+    gh() {
+      if [ \"\$1 \$2\" = 'release download' ]; then
+        while [ \$# -gt 0 ]; do
+          if [ \"\$1\" = --dir ]; then dir=\$2; break; fi
+          shift
+        done
+        echo different >\"\$dir/install.yaml\"
+        return 0
+      fi
+      echo mutation >>'$state/mutations.log'
+      return 1
+    }
+    reconcile_install_asset
+  "
+  [ ! -e "$state/mutations.log" ] || fail "conflicting install asset was overwritten"
+}
+
+test_chart_reconciliation() {
+  local state="$TEST_TMP/chart-identical"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  make_chart_archive "$state/remote" "$state/remote.tgz" 'version: 0.7.2'
+  (
+    EXPECTED_CHART_TGZ="$state/chart.tgz"
+    helm() {
+      case "$1" in
+        pull) cp "$state/remote.tgz" "${@: -1}/inari-agent-0.7.2.tgz" ;;
+        push) echo push >>"$state/mutations.log"; return 1 ;;
+        lint) return 0 ;;
+        template)
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    reconcile_chart
+  )
+  [ ! -e "$state/mutations.log" ] || fail "identical chart was repushed"
+
+  state="$TEST_TMP/chart-absent"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  (
+    EXPECTED_CHART_TGZ="$state/chart.tgz"
+    helm() {
+      case "$1" in
+        pull) echo 'not found' >&2; return 1 ;;
+        registry) return 0 ;;
+        push) printf '%s\n' "$*" >>"$state/mutations.log"; return 0 ;;
+        lint) return 0 ;;
+        template)
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    reconcile_chart
+  )
+  assert_eq 1 "$(wc -l <"$state/mutations.log")" "missing chart push count"
+
+  state="$TEST_TMP/chart-conflict"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  make_chart_archive "$state/remote" "$state/remote.tgz" 'version: 9.9.9'
+  expect_failure "different chart is immutable" bash -c "
+    source '$HELPER'
+    EXPECTED_CHART_TGZ='$state/chart.tgz'
+    helm() {
+      case \"\$1\" in
+        pull)
+          while [ \$# -gt 0 ]; do
+            if [ \"\$1\" = --destination ]; then dir=\$2; break; fi
+            shift
+          done
+          cp '$state/remote.tgz' \"\$dir/inari-agent-0.7.2.tgz\"
+          ;;
+        push) echo push >>'$state/mutations.log'; return 1 ;;
+        *) return 0 ;;
+      esac
+    }
+    reconcile_chart
+  "
+  [ ! -e "$state/mutations.log" ] || fail "conflicting chart was repushed"
+}
+
 TESTS=(
+  test_extended_contract_surface
   test_authorization
   test_pr_evidence
   test_notes_and_release_validation
@@ -394,6 +717,12 @@ TESTS=(
   test_slsa_validation
   test_go_verification
   test_immutable_checkout
+  test_preflight_conflict_guards
+  test_signature_and_sbom_state
+  test_provenance_state
+  test_go_independent_downloads
+  test_install_asset_reconciliation
+  test_chart_reconciliation
 )
 
 for test_name in "${TESTS[@]}"; do
