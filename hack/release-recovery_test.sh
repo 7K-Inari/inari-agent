@@ -120,6 +120,24 @@ attestation_output_json() {
   jq -n --arg payload "$payload" '{payload:$payload}'
 }
 
+wrong_issuer_attestation_error() {
+  cat <<'EOF'
+Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+error during command execution: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+EOF
+}
+
+wrong_identity_attestation_error() {
+  cat <<'EOF'
+Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+error during command execution: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+EOF
+}
+
 write_changelog() {
   cat >"$TEST_TMP/CHANGELOG.md" <<'EOF'
 # Changelog
@@ -509,6 +527,33 @@ test_slsa_validation() {
     "$digest" "$workflow"
   expect_failure "SLSA wrong subject" validate_slsa_statements_json "$statement" \
     sha256:1111111111111111111111111111111111111111111111111111111111111111 "$workflow"
+
+  local error_file="$TEST_TMP/attestation-absence-error"
+  wrong_issuer_attestation_error >"$error_file"
+  expect_failure "wrong issuer is not attestation absence" attestation_error_indicates_absence "$error_file"
+  wrong_identity_attestation_error >"$error_file"
+  expect_failure "wrong identity is not attestation absence" attestation_error_indicates_absence "$error_file"
+
+  # Real cosign v2.2.3 legacy absence includes a trailing colon and main.go
+  # prefix. The v3 bare form uses Error/error during command execution prefixes.
+  printf 'Error: no matching attestations: \nmain.go:74: error during command execution: no matching attestations: \n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "legacy bare absence was rejected"
+  printf 'Error: no matching attestations\nerror during command execution: no matching attestations\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "current bare absence was rejected"
+  printf 'Error: no attestations found\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "no-attestations-found absence was rejected"
+  printf 'attestation not found\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "attestation-not-found absence was rejected"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "explicit predicate absence was rejected"
+  printf 'Error: no matching attestations: registry unavailable\n' >"$error_file"
+  expect_failure "bare absence prefix with error explanation is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'Error: no matching attestations\nregistry unavailable\n' >"$error_file"
+  expect_failure "bare absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson\nregistry unavailable\n' >"$error_file"
+  expect_failure "predicate absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
+  : >"$error_file"
+  expect_failure "empty stderr is not absence" attestation_error_indicates_absence "$error_file"
 }
 
 valid_go_download_json() {
@@ -561,7 +606,7 @@ test_immutable_checkout() {
 
 export TEST_TMP
 export -f source_pr_json release_pr_json six_checks_json original_release_check_runs_json valid_tag_json valid_release_json
-export -f sbom_statement_json attestation_output_json
+export -f sbom_statement_json attestation_output_json wrong_issuer_attestation_error wrong_identity_attestation_error
 
 test_extended_contract_surface() {
   declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
@@ -875,6 +920,36 @@ test_signature_and_sbom_state() {
     sbom_state \"\$digest\"
   "
   [ ! -e "$TEST_TMP/sbom-wrong-identity-output" ] || fail "wrong-identity SBOM produced a mutation decision"
+
+  # Real cosign v3.1.5 stderr where both expected and any-identity reads reject
+  # certificate identity/issuer must never become an SBOM generation decision.
+  wrong_issuer_attestation_error >"$TEST_TMP/sbom-wrong-issuer.err"
+  expect_failure "both SBOM reads reject wrong issuer" bash -c "
+    source '$HELPER'
+    cosign() {
+      echo call >>'$TEST_TMP/sbom-wrong-issuer.calls'
+      cat '$TEST_TMP/sbom-wrong-issuer.err' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-wrong-issuer-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-wrong-issuer-output" ] || fail "wrong-issuer SBOM produced exists output"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-wrong-issuer.calls")" "wrong-issuer SBOM read count"
+
+  wrong_identity_attestation_error >"$TEST_TMP/sbom-both-wrong-identity.err"
+  expect_failure "both SBOM reads reject wrong identity" bash -c "
+    source '$HELPER'
+    cosign() {
+      echo call >>'$TEST_TMP/sbom-both-wrong-identity.calls'
+      cat '$TEST_TMP/sbom-both-wrong-identity.err' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-both-wrong-identity-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-both-wrong-identity-output" ] || fail "both-rejected SBOM identity produced exists output"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-both-wrong-identity.calls")" "both-rejected SBOM identity read count"
 
   expect_failure "wrong-subject SBOM is rejected" bash -c "
     source '$HELPER'
@@ -1256,6 +1331,76 @@ test_provenance_state() {
   ) >"$TEST_TMP/provenance-wrong-identity.log" 2>&1; then
     fail "wrong-identity legacy provenance was accepted"
   fi
+
+  # Both legacy expected/any reads rejecting with the real certificate errors
+  # is a conflict, never absence. Current-storage fallback must not be reached.
+  wrong_issuer_attestation_error >"$TEST_TMP/slsa-wrong-issuer.err"
+  expect_failure "both SLSA reads reject wrong issuer" bash -c "
+    source '$HELPER'
+    legacy_cosign() {
+      echo call >>'$TEST_TMP/slsa-wrong-issuer.calls'
+      cat '$TEST_TMP/slsa-wrong-issuer.err' >&2
+      return 1
+    }
+    cosign() { echo unexpected >>'$TEST_TMP/slsa-wrong-issuer-current.calls'; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT='$TEST_TMP/slsa-wrong-issuer-output'
+    GITHUB_SHA='$workflow'
+    provenance_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/slsa-wrong-issuer-output" ] || fail "wrong-issuer SLSA produced exists output"
+  [ ! -e "$TEST_TMP/slsa-wrong-issuer-current.calls" ] || fail "wrong-issuer SLSA unexpectedly used current fallback"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-wrong-issuer.calls")" "wrong-issuer SLSA read count"
+
+  wrong_identity_attestation_error >"$TEST_TMP/slsa-both-wrong-identity.err"
+  expect_failure "both SLSA reads reject wrong identity" bash -c "
+    source '$HELPER'
+    legacy_cosign() {
+      echo call >>'$TEST_TMP/slsa-both-wrong-identity.calls'
+      cat '$TEST_TMP/slsa-both-wrong-identity.err' >&2
+      return 1
+    }
+    cosign() { echo unexpected >>'$TEST_TMP/slsa-both-wrong-identity-current.calls'; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT='$TEST_TMP/slsa-both-wrong-identity-output'
+    GITHUB_SHA='$workflow'
+    provenance_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/slsa-both-wrong-identity-output" ] || fail "both-rejected SLSA identity produced exists output"
+  [ ! -e "$TEST_TMP/slsa-both-wrong-identity-current.calls" ] || fail "both-rejected SLSA identity unexpectedly used current fallback"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-both-wrong-identity.calls")" "both-rejected SLSA identity read count"
+
+  # Real v3 wording on a signature-only image: the expected generator identity
+  # rejects the signature certificate, then any-identity explicitly proves the
+  # SLSA predicate absent. Only that independent predicate evidence is absence.
+  printf '%s\n' \
+    'Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value to match regex "^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"' \
+    'error during command execution: no matching attestations: failed to verify certificate identity' >"$TEST_TMP/slsa-current-identity.err"
+  printf '%s\n' \
+    'Error: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1' \
+    'error during command execution: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1' >"$TEST_TMP/slsa-current-absence.err"
+  output="$TEST_TMP/provenance-current-signature-only-output"
+  (
+    legacy_cosign() {
+      printf 'Error: no matching attestations: \nmain.go:74: error during command execution: no matching attestations: \n' >&2
+      return 1
+    }
+    cosign() {
+      echo call >>"$TEST_TMP/slsa-current-signature-only.calls"
+      if [[ "$*" == *'--certificate-identity-regexp .*'* ]]; then
+        cat "$TEST_TMP/slsa-current-absence.err" >&2
+      else
+        cat "$TEST_TMP/slsa-current-identity.err" >&2
+      fi
+      return 1
+    }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "current signature-only SLSA absence"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-current-signature-only.calls")" "current signature-only SLSA read count"
 
   # The v3-only failure mode cannot silently return to the old behavior.
   if (
