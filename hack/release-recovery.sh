@@ -232,6 +232,21 @@ assert_release_commit() {
   }
 }
 
+api_error_indicates_absence() {
+  local error=$1
+  awk '
+    /^[[:space:]]*$/ { next }
+    {
+      if ($0 ~ /^[[:space:]]*gh: .+ \(HTTP 404\)[[:space:]]*$/) found = 1
+      else invalid = 1
+    }
+    END {
+      if (found && !invalid) exit 0
+      exit 1
+    }
+  ' "$error"
+}
+
 api_optional() {
   local endpoint=$1 output=$2 error
   error=$(mktemp)
@@ -239,7 +254,7 @@ api_optional() {
     rm -f "$error"
     return 0
   fi
-  if grep -Eq '(^|[^0-9])404([^0-9]|$)' "$error"; then
+  if api_error_indicates_absence "$error"; then
     : >"$output"
     rm -f "$error"
     return 2
@@ -522,7 +537,7 @@ validate_image_index_json() {
   local index=$1
   jq -e '
     (([.manifests[]? | select(.platform.os == "linux") | .platform.architecture] |
-      unique | sort) == ["amd64", "arm64"])
+      sort) == ["amd64", "arm64"])
   ' <<<"$index" >/dev/null || {
     fail "image index must contain exactly linux/amd64 and linux/arm64 runtime platforms"
     return 1
@@ -714,7 +729,7 @@ slsa_statements_match_workflow() {
     --arg builder "$SLSA_GENERATOR_IDENTITY" '
     any(.[];
       (any(.subject[]?; .name == $image and .digest.sha256 == $digest)) and
-      (.predicate.builder.id | startswith($builder)) and
+      (.predicate.builder.id | startswith($builder + "@")) and
       (.predicate.invocation.configSource.uri |
         startswith("git+https://github.com/7K-Inari/inari-agent@")) and
       (.predicate.invocation.configSource.digest.sha1 == $workflow) and
@@ -879,9 +894,9 @@ attestation_error_indicates_absence() {
   local error=$1
   # Every non-empty stderr line must be allowlisted absence evidence. Bare
   # phrases permit only an optional trailing colon and reviewed cosign prefixes;
-  # predicate mismatches permit the trailing list of other predicate types.
-  # Certificate explanations, registry errors, and mixed valid/error output fail.
-  local pattern='^[[:space:]]*((Error: |error during command execution: |main.go:[0-9]+: error during command execution: |no matching attestations: )*)(none of the attestations matched (the )?predicate type.*|(no matching attestations|no attestations found|attestation not found):?)[[:space:]]*$'
+  # predicate mismatches permit only the requested type and found predicate URI
+  # character list. Certificate explanations, registry errors, and mixed output fail.
+  local pattern='^[[:space:]]*((Error: |error during command execution: |main.go:[0-9]+: error during command execution: |no matching attestations: )*)(none of the attestations matched (the )?predicate type:?|none of the attestations matched (the )?predicate type:[[:space:]]*(spdxjson|slsaprovenance),[[:space:]]*found:[[:space:]]*[A-Za-z0-9:/?#._+=,@%-]*|(no matching attestations|no attestations found|attestation not found):?)[[:space:]]*$'
   awk -v pattern="$pattern" '
     /^[[:space:]]*$/ { next }
     {
@@ -1096,7 +1111,7 @@ chart_error_indicates_absence() {
     /^[[:space:]]*$/ { next }
     {
       exact = $0 ~ /^[[:space:]]*Error: failed to perform "FetchReference" on source: ghcr[.]io\/7k-inari\/charts\/inari-agent:0[.]7[.]2: not found[[:space:]]*$/
-      registry = $0 ~ /^[[:space:]]*Error: .*ghcr[.]io\/7k-inari\/charts\/inari-agent(:0[.]7[.]2)?: .*(MANIFEST_UNKNOWN|NAME_UNKNOWN|manifest unknown|name unknown).*$/
+      registry = $0 ~ /^[[:space:]]*Error: (failed to perform "[A-Za-z]+" on source: )?ghcr[.]io\/7k-inari\/charts\/inari-agent(:0[.]7[.]2)?: ((MANIFEST_UNKNOWN|NAME_UNKNOWN): )?(manifest unknown|name unknown)(; map\[[^]]*\])?[[:space:]]*$/
       if (exact || registry) found = 1
       else invalid = 1
     }

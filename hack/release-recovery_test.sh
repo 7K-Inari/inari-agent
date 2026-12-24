@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The runbook exports RUN_ID for public verification; never let it leak into
+# the offline state machines and override their controlled GITHUB_SHA values.
+unset RUN_ID
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HELPER="$ROOT/hack/release-recovery.sh"
 TEST_TMP=$(mktemp -d)
@@ -523,6 +527,8 @@ test_image_validation() {
   validate_image_index_json "$index"
   expect_failure "missing arm64" validate_image_index_json \
     "$(echo "$index" | jq 'del(.manifests[] | select(.platform.architecture == "arm64"))')"
+  expect_failure "duplicate amd64 is ambiguous" validate_image_index_json \
+    "$(echo "$index" | jq '.manifests += [.manifests[] | select(.platform.architecture == "amd64")]')"
 
   local config
   config=$(jq -n --arg sha "$EXPECTED_RELEASE_COMMIT" '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
@@ -604,6 +610,9 @@ test_slsa_validation() {
   expect_failure "SLSA wrong generator" validate_slsa_statements_json \
     "$(jq '.[0].predicate.builder.id = "https://example.invalid/untrusted-builder"' <<<"$statement")" \
     "$digest" "$workflow"
+  expect_failure "SLSA generator suffix is not the pinned builder" validate_slsa_statements_json \
+    "$(jq --arg builder "${SLSA_GENERATOR_IDENTITY}.evil" '.[0].predicate.builder.id = $builder' <<<"$statement")" \
+    "$digest" "$workflow"
   expect_failure "SLSA wrong repository" validate_slsa_statements_json \
     "$(jq '.[0].predicate.invocation.configSource.uri = "git+https://github.com/other/repository@refs/heads/main"' <<<"$statement")" \
     "$digest" "$workflow"
@@ -626,6 +635,12 @@ test_slsa_validation() {
   attestation_error_indicates_absence "$error_file" || fail "attestation-not-found absence was rejected"
   printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1\n' >"$error_file"
   attestation_error_indicates_absence "$error_file" || fail "explicit predicate absence was rejected"
+  printf 'Error: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1,https://spdx.dev/Document\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "predicate URI list absence was rejected"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson; failed to verify certificate identity\n' >"$error_file"
+  expect_failure "same-line predicate/identity error is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1; authentication failed\n' >"$error_file"
+  expect_failure "same-line predicate/auth suffix is rejected" attestation_error_indicates_absence "$error_file"
   printf 'Error: no matching attestations: registry unavailable\n' >"$error_file"
   expect_failure "bare absence prefix with error explanation is rejected" attestation_error_indicates_absence "$error_file"
   printf 'Error: no matching attestations\nregistry unavailable\n' >"$error_file"
@@ -937,7 +952,10 @@ assert_api_optional_failure_status() (
 
 test_missing_object_error_classification() {
   assert_api_optional_failure_status 2 'gh: Not Found (HTTP 404)'
+  assert_api_optional_failure_status 2 'gh: Package not found. (HTTP 404)'
   assert_api_optional_failure_status 1 'Not Found'
+  assert_api_optional_failure_status 1 'authentication failed while resolving HTTP 404'
+  assert_api_optional_failure_status 1 $'gh: Not Found (HTTP 404)\ngh: Resource not accessible by integration (HTTP 403)'
   assert_api_optional_failure_status 1 'gh: HTTP 401: Requires authentication'
   assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 403)'
   assert_api_optional_failure_status 1 'gh: HTTP 500: internal failure'
@@ -960,6 +978,8 @@ test_missing_object_error_classification() {
   chart_error_indicates_absence "$error" || fail "real Helm v4 chart absence was rejected"
   printf 'Error: ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown\n' >"$error"
   chart_error_indicates_absence "$error" || fail "registry chart manifest absence was rejected"
+  printf 'Error: failed to perform "Pull" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown; map[Tag:0.7.2]\n' >"$error"
+  chart_error_indicates_absence "$error" || fail "registry chart map absence was rejected"
   printf 'not found\n' >"$error"
   expect_failure "generic chart not-found is not absence" chart_error_indicates_absence "$error"
   printf 'Error: failed to perform "FetchReference" on source: ghcr.io/other/charts/inari-agent:0.7.2: not found\n' >"$error"
@@ -968,6 +988,10 @@ test_missing_object_error_classification() {
   expect_failure "chart auth error is not absence" chart_error_indicates_absence "$error"
   printf 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found\nHTTP 403: forbidden\n' >"$error"
   expect_failure "mixed chart absence/auth error fails closed" chart_error_indicates_absence "$error"
+  printf 'Error: unauthorized while reading ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown\n' >"$error"
+  expect_failure "same-line chart auth/manifest error fails closed" chart_error_indicates_absence "$error"
+  printf 'Error: ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown; authentication failed\n' >"$error"
+  expect_failure "same-line chart manifest/auth suffix fails closed" chart_error_indicates_absence "$error"
 }
 
 test_signature_and_sbom_state() {
@@ -1077,6 +1101,21 @@ test_signature_and_sbom_state() {
   "
   [ ! -e "$TEST_TMP/sbom-both-wrong-identity-output" ] || fail "both-rejected SBOM identity produced exists output"
   assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-both-wrong-identity.calls")" "both-rejected SBOM identity read count"
+
+  printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1; failed to verify certificate identity\n' \
+    >"$TEST_TMP/sbom-same-line-mixed.err"
+  expect_failure "both SBOM reads reject same-line mixed errors" bash -c "
+    source '$HELPER'
+    cosign() {
+      echo call >>'$TEST_TMP/sbom-same-line-mixed.calls'
+      cat '$TEST_TMP/sbom-same-line-mixed.err' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-same-line-mixed-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-same-line-mixed-output" ] || fail "same-line mixed SBOM error produced exists output"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-same-line-mixed.calls")" "same-line mixed SBOM read count"
 
   expect_failure "wrong-subject SBOM is rejected" bash -c "
     source '$HELPER'
