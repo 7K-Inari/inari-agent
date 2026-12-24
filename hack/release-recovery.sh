@@ -374,7 +374,23 @@ assert_no_newer_stable_release() {
         select(.major > 0 or .minor > 7 or (.minor == 7 and .patch > 2))
       ] | length == 0
     ' >/dev/null || {
-      fail "a newer stable release exists; refusing out-of-order latest publication"
+      fail "a newer stable Release exists; refusing out-of-order latest publication"
+      return 1
+    }
+
+  # A tag without a Release still conflicts with moving latest backward. Slurp
+  # paginated responses so every page is checked as one JSON array of arrays.
+  gh api --paginate --slurp \
+    "repos/$EXPECTED_REPOSITORY/git/matching-refs/tags/v?per_page=100" |
+    jq -e '
+      [ .[][] | .ref |
+        select(test("^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$")) |
+        capture("^refs/tags/v(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)$") |
+        map_values(tonumber) |
+        select(.major > 0 or .minor > 7 or (.minor == 7 and .patch > 2))
+      ] | length == 0
+    ' >/dev/null || {
+      fail "a newer stable tag exists; refusing out-of-order latest publication"
       return 1
     }
 }
@@ -400,10 +416,15 @@ preflight() {
   refresh_release_state
   if [ "$TAG_EXISTS" = true ] || [ "$RELEASE_EXISTS" = true ]; then
     resume=true
-    prior_recovery_attempt || {
-      fail "existing release state has no prior recovery dispatch/rerun provenance"
-      return 1
-    }
+    # A successful finalize-release in this run already passed the initial
+    # no-conflict preflight and created or exactly validated this state. Only
+    # genuinely preexisting state needs provenance from an earlier run/attempt.
+    if [ "${RECOVERY_FINALIZED:-}" != success ]; then
+      prior_recovery_attempt || {
+        fail "existing release state has no current-finalize or prior recovery provenance"
+        return 1
+      }
+    fi
   fi
   if [ "$RELEASE_EXISTS" = true ] && [ "$TAG_EXISTS" != true ]; then
     fail "Release exists without its tag; refusing to repair by retagging"

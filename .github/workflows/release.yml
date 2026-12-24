@@ -294,6 +294,7 @@ jobs:
         env:
           CONFIRMATION: ${{ inputs.confirmation }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}
         run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh preflight
 
       - name: Install cosign
@@ -414,6 +415,7 @@ jobs:
         env:
           CONFIRMATION: ${{ inputs.confirmation }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}
         run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh reconcile-manifests
 
       - name: Render normal release install manifest

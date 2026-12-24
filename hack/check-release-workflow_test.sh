@@ -55,6 +55,8 @@ require_literal "$workflow" 'git archive "$SHA"'
 require_literal "$workflow" 'context: ${{ steps.release-context.outputs.path }}'
 require_literal "$workflow" "steps.image-state.outputs.exists == 'false'"
 require_literal "$workflow" 'needs.image.outputs.provenance_exists'
+finalize_marker_count=$(grep -Fc 'RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}' "$workflow")
+[ "$finalize_marker_count" -eq 2 ] || fail "image and manifests need same-run finalize provenance"
 
 # Recovery tools come from the reviewed workflow commit in a separate checkout;
 # the f5ba2e source tree intentionally predates the helper.

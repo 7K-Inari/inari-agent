@@ -109,6 +109,60 @@ EOF
   extract_release_notes "$TEST_TMP/CHANGELOG.md" >"$TEST_TMP/notes.md"
 }
 
+# Model the immutable Git evidence instead of depending on the runner's clone.
+# GitHub Actions uses a one-commit checkout by default, and the historical
+# release-PR head is not necessarily on any fetched branch.
+mock_release_commit_git() {
+  case "$*" in
+    "rev-parse --verify ${EXPECTED_RELEASE_COMMIT}^{commit}")
+      printf '%s\n' "$EXPECTED_RELEASE_COMMIT"
+      ;;
+    "rev-parse ${EXPECTED_RELEASE_COMMIT}^{tree}"|"rev-parse ${EXPECTED_RELEASE_PR_HEAD}^{tree}")
+      printf '%s\n' "$EXPECTED_RELEASE_TREE"
+      ;;
+    "show -s --format=%P ${EXPECTED_RELEASE_COMMIT}"|"show -s --format=%P ${EXPECTED_RELEASE_PR_HEAD}")
+      printf '%s\n' "$EXPECTED_SOURCE_MERGE"
+      ;;
+    "show -s --format=%s ${EXPECTED_RELEASE_COMMIT}")
+      printf '%s\n' 'chore(main): release 0.7.2 (#106)'
+      ;;
+    "diff --quiet ${EXPECTED_SOURCE_MERGE} ${EXPECTED_RELEASE_COMMIT}")
+      return 1
+      ;;
+    "diff --name-only ${EXPECTED_SOURCE_MERGE} ${EXPECTED_RELEASE_COMMIT}")
+      printf '%s\n' '.release-please-manifest.json' 'CHANGELOG.md'
+      ;;
+    "show ${EXPECTED_RELEASE_COMMIT}:.release-please-manifest.json")
+      printf '%s\n' '{".":"0.7.2"}'
+      ;;
+    "show ${EXPECTED_RELEASE_COMMIT}:CHANGELOG.md")
+      cat "$TEST_TMP/CHANGELOG.md"
+      ;;
+    "merge-base --is-ancestor ${EXPECTED_RELEASE_COMMIT} origin/main")
+      return 0
+      ;;
+    *)
+      printf 'unexpected mocked git command: %s\n' "$*" >&2
+      return 1
+      ;;
+  esac
+}
+
+assert_release_commit_with_mock() (
+  write_changelog
+  git() { mock_release_commit_git "$@"; }
+  assert_release_commit
+)
+
+assert_release_commit_without_main() (
+  write_changelog
+  git() {
+    if [ "$1" = merge-base ]; then return 1; fi
+    mock_release_commit_git "$@"
+  }
+  assert_release_commit
+)
+
 test_authorization() {
   local output="$TEST_TMP/authorization.out"
   (
@@ -437,18 +491,8 @@ test_extended_contract_surface() {
 }
 
 test_preflight_conflict_guards() {
-  # The actual immutable release evidence remains readable in this checkout.
-  assert_release_commit
-
-  expect_failure "rewritten main loses release containment" bash -c "
-    source '$HELPER'
-    REAL_GIT=\$(command -v git)
-    git() {
-      if [ \"\$1\" = merge-base ]; then return 1; fi
-      \"\$REAL_GIT\" \"\$@\"
-    }
-    assert_release_commit
-  "
+  assert_release_commit_with_mock
+  expect_failure "rewritten main loses release containment" assert_release_commit_without_main
 
   expect_failure "existing Release requires recovery history" bash -c "
     source '$HELPER'
@@ -474,11 +518,79 @@ test_preflight_conflict_guards() {
     preflight
   "
 
+  # After this run's finalize-release succeeds, its exact Release is valid
+  # same-run state, not an unexplained preexisting artifact. The deliberately
+  # failing prior-history stub proves that path is not consulted.
+  bash -c "
+    source '$HELPER'
+    assert_dispatch_authorized() { :; }
+    assert_release_commit() { :; }
+    git() { :; }
+    gh() {
+      case \"\$*\" in
+        'pr view 110 '*) source_pr_json ;;
+        'pr view 106 '*) release_pr_json ;;
+        'api repos/7K-Inari/inari-agent/actions/runs?head_sha='*) echo '{\"total_count\":0}' ;;
+        *) return 1 ;;
+      esac
+    }
+    refresh_release_state() {
+      TAG_EXISTS=true
+      RELEASE_EXISTS=true
+      TAG_JSON=\$(valid_tag_json)
+      RELEASE_JSON=\$(valid_release_json)
+    }
+    assert_current_release_valid() { :; }
+    prior_recovery_attempt() { return 1; }
+    assert_no_newer_stable_release() { :; }
+    assert_no_orphaned_artifacts() { :; }
+    RECOVERY_FINALIZED=success
+    preflight
+  " || fail "same-run finalized Release was rejected without prior history"
+
   expect_failure "newer stable release blocks latest recovery" bash -c "
     source '$HELPER'
-    gh() { echo '[{\"tag_name\":\"v0.7.3\",\"draft\":false,\"prerelease\":false}]'; }
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100')
+          echo '[{\"tag_name\":\"v0.7.3\",\"draft\":false,\"prerelease\":false}]'
+          ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100') echo '[[]]' ;;
+        *) return 1 ;;
+      esac
+    }
     assert_no_newer_stable_release
   "
+
+  expect_failure "newer stable tag without Release blocks latest recovery" bash -c "
+    source '$HELPER'
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100') echo '[]' ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100')
+          echo '[[{\"ref\":\"refs/tags/v0.7.3\"}]]'
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_no_newer_stable_release
+  "
+
+  bash -c "
+    source '$HELPER'
+    gh() {
+      case \"\$*\" in
+        'api repos/7K-Inari/inari-agent/releases?per_page=100')
+          echo '[{\"tag_name\":\"v0.7.2\",\"draft\":false,\"prerelease\":false}]'
+          ;;
+        'api --paginate --slurp repos/7K-Inari/inari-agent/git/matching-refs/tags/v?per_page=100')
+          echo '[[{\"ref\":\"refs/tags/v0.7.2\"},{\"ref\":\"refs/tags/v0.7.2-edge\"}]]'
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    assert_no_newer_stable_release
+  " || fail "current stable release/tag or prerelease tag was rejected"
 
   expect_failure "orphan image is rejected" bash -c "
     source '$HELPER'
