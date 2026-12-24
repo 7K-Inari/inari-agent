@@ -18,6 +18,7 @@ readonly EXPECTED_MODULE=github.com/7K-Inari/inari-agent
 readonly RELEASE_WORKFLOW_IDENTITY="https://github.com/$EXPECTED_REPOSITORY/.github/workflows/release.yml@refs/heads/main"
 readonly SLSA_GENERATOR_PATH=.github/workflows/generator_container_slsa3.yml
 readonly SLSA_GENERATOR_IDENTITY="https://github.com/slsa-framework/slsa-github-generator/$SLSA_GENERATOR_PATH"
+readonly SLSA_GENERATOR_IDENTITY_RE='^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@'
 
 fail() {
   echo "release-recovery: $*" >&2
@@ -189,10 +190,10 @@ assert_release_commit() {
   notes=$(mktemp)
   git show "$EXPECTED_RELEASE_COMMIT:CHANGELOG.md" >"$changelog"
   extract_release_notes "$changelog" >"$notes"
-  grep -Fq '#103' "$notes" && grep -Fq '#110' "$notes" || {
+  if ! grep -Fq '#103' "$notes" || ! grep -Fq '#110' "$notes"; then
     fail "release notes do not contain both #103 and #110"
     return 1
-  }
+  fi
   [ "$(git show "$EXPECTED_RELEASE_COMMIT:CHANGELOG.md" | grep -c '^## \[0\.7\.2\]')" = 1 ] || {
     fail "CHANGELOG must contain exactly one 0.7.2 section"
     return 1
@@ -201,10 +202,10 @@ assert_release_commit() {
   local pr_tree pr_parents
   pr_tree=$(git rev-parse "$EXPECTED_RELEASE_PR_HEAD^{tree}")
   pr_parents=$(git show -s --format=%P "$EXPECTED_RELEASE_PR_HEAD")
-  [ "$pr_tree" = "$EXPECTED_RELEASE_TREE" ] && [ "$pr_parents" = "$EXPECTED_SOURCE_MERGE" ] || {
+  if [ "$pr_tree" != "$EXPECTED_RELEASE_TREE" ] || [ "$pr_parents" != "$EXPECTED_SOURCE_MERGE" ]; then
     fail "release PR head no longer has the reviewed tree/parent"
     return 1
-  }
+  fi
 
   git merge-base --is-ancestor "$EXPECTED_RELEASE_COMMIT" origin/main || {
     fail "main does not contain the fixed release commit"
@@ -286,10 +287,10 @@ validate_remote_release_json() {
 
 assert_current_release_valid() {
   local notes_file=$1
-  [ "$TAG_EXISTS" = true ] && [ "$RELEASE_EXISTS" = true ] || {
+  if [ "$TAG_EXISTS" != true ] || [ "$RELEASE_EXISTS" != true ]; then
     fail "release read-back did not find both the tag and Release"
     return 1
-  }
+  fi
   validate_remote_release_json "$TAG_JSON" "$RELEASE_JSON" "$notes_file"
 }
 
@@ -323,8 +324,9 @@ package_tag_present() {
     fi
     rm -f "$output"
     return "$status"
+  else
+    status=$?
   fi
-  status=$?
   rm -f "$output"
   return "$status"
 }
@@ -504,7 +506,7 @@ validate_image_config_json() {
 
 image_state() {
   require_commands crane jq
-  local digest= exists=false error latest index config architecture
+  local digest='' exists=false error latest index config architecture
   error=$(mktemp)
   if digest=$(crane digest "$EXPECTED_IMAGE:$EXPECTED_TAG" 2>"$error"); then
     exists=true
@@ -610,7 +612,7 @@ validate_go_download_json() {
 }
 
 verify_go() {
-  local commit=${1:-$EXPECTED_RELEASE_COMMIT} tag=${2:-$EXPECTED_TAG}
+  local commit=$EXPECTED_RELEASE_COMMIT tag=$EXPECTED_TAG
   require_commands go jq
   local work first second
   work=$(mktemp -d)
@@ -619,14 +621,14 @@ verify_go() {
   (
     cd "$work"
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
-      GOPRIVATE= GONOPROXY= GONOSUMDB= GOFLAGS= \
+      GOPRIVATE='' GONOPROXY='' GONOSUMDB='' GOFLAGS='' \
       GOMODCACHE="$work/modcache-one" GOCACHE="$work/buildcache-one" \
       go mod download -json "$EXPECTED_MODULE@$tag"
   ) >"$first"
   (
     cd "$work"
     GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
-      GOPRIVATE= GONOPROXY= GONOSUMDB= GOFLAGS= \
+      GOPRIVATE='' GONOPROXY='' GONOSUMDB='' GOFLAGS='' \
       GOMODCACHE="$work/modcache-two" GOCACHE="$work/buildcache-two" \
       go mod download -json "$EXPECTED_MODULE@$tag"
   ) >"$second"
@@ -639,6 +641,40 @@ verify_go() {
     return 1
   }
   jq '{Version, Origin, Sum, GoModSum}' "$first"
+}
+
+normal_release_outputs() {
+  [ "${GITHUB_REPOSITORY:-}" = "$EXPECTED_REPOSITORY" ] || {
+    fail "normal release repository mismatch"
+    return 1
+  }
+  local output=${GITHUB_OUTPUT:-/dev/stdout}
+  if [ "${RP_RELEASE_CREATED:-false}" != true ]; then
+    echo "publish=false" >>"$output"
+    return 0
+  fi
+  [ "${RP_SHA:-}" = "${GITHUB_SHA:-}" ] || {
+    fail "normal release-please sha does not equal the push commit"
+    return 1
+  }
+  [[ "${RP_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
+    fail "normal release sha is not a full lowercase Git SHA"
+    return 1
+  }
+  [[ "${RP_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+    fail "normal release version is not semver"
+    return 1
+  }
+  [ "${RP_TAG_NAME:-}" = "v$RP_VERSION" ] || {
+    fail "normal release tag/version outputs disagree"
+    return 1
+  }
+  {
+    echo "publish=true"
+    echo "tag_name=$RP_TAG_NAME"
+    echo "version=$RP_VERSION"
+    echo "sha=$RP_SHA"
+  } >>"$output"
 }
 
 decode_slsa_output() {
@@ -669,7 +705,7 @@ provenance_state() {
   workflow_sha=$(slsa_workflow_sha)
   if cosign verify-attestation --type slsaprovenance \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-      --certificate-identity-regexp "^$SLSA_GENERATOR_IDENTITY@" \
+      --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
       "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
     statements=$(decode_slsa_output "$output")
     validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
@@ -689,7 +725,7 @@ verify_slsa() {
   workflow_sha=$(slsa_workflow_sha)
   cosign verify-attestation --type slsaprovenance \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    --certificate-identity-regexp "^$SLSA_GENERATOR_IDENTITY@" \
+    --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
     "$EXPECTED_IMAGE@$digest" >"$output"
   statements=$(decode_slsa_output "$output")
   validate_slsa_statements_json "$statements" "$digest" "$workflow_sha"
@@ -879,7 +915,7 @@ verify_publication() {
 
 usage() {
   cat >&2 <<'EOF'
-usage: hack/release-recovery.sh <preflight|assert-checkout|finalize-release|image-state|signature-state|sbom-state|provenance-state|reconcile-manifests|verify>
+usage: hack/release-recovery.sh <preflight|assert-checkout|normal-outputs|finalize-release|image-state|signature-state|sbom-state|provenance-state|reconcile-manifests|verify>
 Only the fixed, reviewed v0.7.2 recovery target is supported.
 EOF
 }
@@ -888,6 +924,7 @@ main() {
   case "${1:-}" in
     preflight) preflight ;;
     assert-checkout) assert_immutable_checkout ;;
+    normal-outputs) normal_release_outputs ;;
     finalize-release) ensure_release ;;
     image-state) image_state ;;
     signature-state)

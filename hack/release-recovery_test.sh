@@ -312,6 +312,44 @@ test_image_validation() {
     image_state
   )
   assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing image state"
+
+  local digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  local expected_index="$index" expected_config="$config" expected_digest="$digest"
+  output="$TEST_TMP/image-existing-output"
+  (
+    crane() {
+      case "$1" in
+        digest) echo "$expected_digest" ;;
+        manifest) echo "$expected_index" ;;
+        config) echo "$expected_config" ;;
+        *) return 1 ;;
+      esac
+    }
+    GITHUB_OUTPUT="$output"
+    image_state
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "existing image state"
+  assert_file_contains "$output" "$digest"
+
+  if (
+    crane() {
+      case "$1" in
+        digest)
+          if [[ "$*" = *':latest' ]]; then
+            echo sha256:1111111111111111111111111111111111111111111111111111111111111111
+          else
+            echo "$expected_digest"
+          fi
+          ;;
+        manifest) echo "$expected_index" ;;
+        config) echo "$expected_config" ;;
+      esac
+    }
+    GITHUB_OUTPUT="$TEST_TMP/image-wrong-latest-output"
+    image_state
+  ) >"$TEST_TMP/image-wrong-latest.log" 2>&1; then
+    fail "different latest digest was accepted"
+  fi
 }
 
 test_slsa_validation() {
@@ -390,6 +428,7 @@ export -f source_pr_json release_pr_json six_checks_json valid_tag_json valid_re
 
 test_extended_contract_surface() {
   declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
+  declare -F normal_release_outputs >/dev/null || fail "normal_release_outputs is not implemented"
   declare -F provenance_state >/dev/null || fail "provenance_state is not implemented"
   declare -F reconcile_install_asset >/dev/null || fail "reconcile_install_asset is not implemented"
   declare -F reconcile_chart >/dev/null || fail "reconcile_chart is not implemented"
@@ -454,6 +493,28 @@ test_preflight_conflict_guards() {
     package_tag_present() { return 1; }
     assert_no_orphaned_artifacts
   "
+
+  bash -c "
+    source '$HELPER'
+    api_optional() { return 2; }
+    if package_tag_present inari-agent v0.7.2; then
+      exit 1
+    else
+      status=\$?
+    fi
+    [ \"\$status\" -eq 2 ]
+  " || fail "404 package absence did not preserve status 2"
+
+  bash -c "
+    source '$HELPER'
+    api_optional() { return 1; }
+    if package_tag_present inari-agent v0.7.2; then
+      exit 1
+    else
+      status=\$?
+    fi
+    [ \"\$status\" -eq 1 ]
+  " || fail "package API failure did not preserve status 1"
 
   expect_failure "original commit workflow run requires review" bash -c "
     source '$HELPER'
@@ -647,7 +708,7 @@ test_chart_reconciliation() {
     EXPECTED_CHART_TGZ="$state/chart.tgz"
     helm() {
       case "$1" in
-        pull) cp "$state/remote.tgz" "${@: -1}/inari-agent-0.7.2.tgz" ;;
+        pull) cp "$state/remote.tgz" "${!#}/inari-agent-0.7.2.tgz" ;;
         push) echo push >>"$state/mutations.log"; return 1 ;;
         lint) return 0 ;;
         template)
@@ -708,8 +769,53 @@ test_chart_reconciliation() {
   [ ! -e "$state/mutations.log" ] || fail "conflicting chart was repushed"
 }
 
+test_normal_push_outputs() {
+  local output="$TEST_TMP/normal-release-output"
+  (
+    RP_RELEASE_CREATED=true
+    RP_TAG_NAME=v9.8.7
+    RP_VERSION=9.8.7
+    RP_SHA=1111111111111111111111111111111111111111
+    GITHUB_SHA="$RP_SHA"
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT="$output"
+    normal_release_outputs
+  )
+  assert_file_contains "$output" 'publish=true'
+  assert_file_contains "$output" 'tag_name=v9.8.7'
+  assert_file_contains "$output" 'version=9.8.7'
+  assert_file_contains "$output" 'sha=1111111111111111111111111111111111111111'
+
+  output="$TEST_TMP/normal-nonrelease-output"
+  (
+    RP_RELEASE_CREATED=false
+    RP_TAG_NAME=
+    RP_VERSION=
+    RP_SHA=
+    GITHUB_SHA=1111111111111111111111111111111111111111
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT="$output"
+    normal_release_outputs
+  )
+  assert_file_contains "$output" 'publish=false'
+  if grep -Fq 'tag_name=' "$output"; then fail "non-release push produced a tag output"; fi
+
+  expect_failure "normal release cannot bind a different commit" bash -c "
+    source '$HELPER'
+    RP_RELEASE_CREATED=true
+    RP_TAG_NAME=v9.8.7
+    RP_VERSION=9.8.7
+    RP_SHA=0000000000000000000000000000000000000000
+    GITHUB_SHA=1111111111111111111111111111111111111111
+    GITHUB_REPOSITORY=7K-Inari/inari-agent
+    GITHUB_OUTPUT='$TEST_TMP/normal-wrong-output'
+    normal_release_outputs
+  "
+}
+
 TESTS=(
   test_extended_contract_surface
+  test_normal_push_outputs
   test_authorization
   test_pr_evidence
   test_notes_and_release_validation

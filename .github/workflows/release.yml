@@ -41,10 +41,10 @@ jobs:
   release:
     runs-on: ubuntu-latest
     outputs:
-      publish: ${{ steps.rp.outputs.release_created || steps.recovery.outputs.publish }}
-      tag_name: ${{ steps.rp.outputs.tag_name || steps.recovery.outputs.tag_name }}
-      version: ${{ steps.rp.outputs.version || steps.recovery.outputs.version }}
-      sha: ${{ steps.rp.outputs.sha || steps.recovery.outputs.sha }}
+      publish: ${{ steps.normal.outputs.publish || steps.recovery.outputs.publish }}
+      tag_name: ${{ steps.normal.outputs.tag_name || steps.recovery.outputs.tag_name }}
+      version: ${{ steps.normal.outputs.version || steps.recovery.outputs.version }}
+      sha: ${{ steps.normal.outputs.sha || steps.recovery.outputs.sha }}
       recovery: ${{ steps.recovery.outputs.publish || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -67,11 +67,15 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-pull-request: true
 
-      - name: Bind a normal release to this push commit
-        if: github.event_name == 'push' && steps.rp.outputs.release_created == 'true'
-        run: |
-          set -euo pipefail
-          test "${{ steps.rp.outputs.sha }}" = "${{ github.sha }}"
+      - name: Map normal release-please outputs
+        id: normal
+        if: github.event_name == 'push'
+        env:
+          RP_RELEASE_CREATED: ${{ steps.rp.outputs.release_created }}
+          RP_TAG_NAME: ${{ steps.rp.outputs.tag_name }}
+          RP_VERSION: ${{ steps.rp.outputs.version }}
+          RP_SHA: ${{ steps.rp.outputs.sha }}
+        run: hack/release-recovery.sh normal-outputs
 
       - name: Guard fixed v0.7.2 recovery
         id: recovery

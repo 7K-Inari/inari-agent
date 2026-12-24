@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# This test intentionally matches literal shell and GitHub expressions.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 workflow=".github/workflows/release.yml"
@@ -85,5 +87,22 @@ fi
 
 require_literal "$ci" 'hack/release-recovery_test.sh'
 require_literal "$ci" 'go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9'
+
+runbook="docs/release.md"
+require_literal "$runbook" 'Recovering v0.7.2 after a missed push event'
+require_literal "$runbook" 'gh pr checks "$RECOVERY_PR" --repo "$REPO" --watch'
+require_literal "$runbook" 'gh workflow run release.yml'
+require_literal "$runbook" 'hack/release-recovery.sh verify'
+require_literal "$runbook" 'Origin.Ref'
+require_literal "$runbook" 'refs/heads/main'
+require_literal "$runbook" 'go mod download -json'
+require_literal "$runbook" 'gh pr close 106'
+require_literal "$runbook" 'The user—not the agent—must merge'
+if grep -Eq '^[[:space:]]*gh pr checks.*--required' "$runbook"; then
+  fail "runbook must watch all checks, not a possibly empty required-check set"
+fi
+if grep -Fq 'Origin.Hash == $sha and .Origin.Ref ==' "$runbook"; then
+  fail "Go verification must not require Origin.Ref to equal the release tag"
+fi
 
 echo "Release workflow safety checks passed."
