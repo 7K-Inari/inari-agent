@@ -104,6 +104,40 @@ valid_release_json() {
   }'
 }
 
+sbom_statement_json() {
+  local digest=$1
+  jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" '{
+    _type:"https://in-toto.io/Statement/v0.1",
+    predicateType:"https://spdx.dev/Document",
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{SPDXID:"SPDXRef-DOCUMENT",spdxVersion:"SPDX-2.3"}
+  }'
+}
+
+attestation_output_json() {
+  local statement=$1 payload
+  payload=$(printf '%s' "$statement" | base64 -w0)
+  jq -n --arg payload "$payload" '{payload:$payload}'
+}
+
+wrong_issuer_attestation_error() {
+  cat <<'EOF'
+Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+error during command execution: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected issuer value "https://example.invalid", got "https://token.actions.githubusercontent.com"
+EOF
+}
+
+wrong_identity_attestation_error() {
+  cat <<'EOF'
+Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+error during command execution: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value "https://github.com/7K-Inari/inari-agent/.github/workflows/untrusted.yml@refs/heads/main", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"
+EOF
+}
+
 write_changelog() {
   cat >"$TEST_TMP/CHANGELOG.md" <<'EOF'
 # Changelog
@@ -493,6 +527,33 @@ test_slsa_validation() {
     "$digest" "$workflow"
   expect_failure "SLSA wrong subject" validate_slsa_statements_json "$statement" \
     sha256:1111111111111111111111111111111111111111111111111111111111111111 "$workflow"
+
+  local error_file="$TEST_TMP/attestation-absence-error"
+  wrong_issuer_attestation_error >"$error_file"
+  expect_failure "wrong issuer is not attestation absence" attestation_error_indicates_absence "$error_file"
+  wrong_identity_attestation_error >"$error_file"
+  expect_failure "wrong identity is not attestation absence" attestation_error_indicates_absence "$error_file"
+
+  # Real cosign v2.2.3 legacy absence includes a trailing colon and main.go
+  # prefix. The v3 bare form uses Error/error during command execution prefixes.
+  printf 'Error: no matching attestations: \nmain.go:74: error during command execution: no matching attestations: \n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "legacy bare absence was rejected"
+  printf 'Error: no matching attestations\nerror during command execution: no matching attestations\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "current bare absence was rejected"
+  printf 'Error: no attestations found\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "no-attestations-found absence was rejected"
+  printf 'attestation not found\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "attestation-not-found absence was rejected"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1\n' >"$error_file"
+  attestation_error_indicates_absence "$error_file" || fail "explicit predicate absence was rejected"
+  printf 'Error: no matching attestations: registry unavailable\n' >"$error_file"
+  expect_failure "bare absence prefix with error explanation is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'Error: no matching attestations\nregistry unavailable\n' >"$error_file"
+  expect_failure "bare absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
+  printf 'Error: none of the attestations matched the predicate type: spdxjson\nregistry unavailable\n' >"$error_file"
+  expect_failure "predicate absence mixed with registry error is rejected" attestation_error_indicates_absence "$error_file"
+  : >"$error_file"
+  expect_failure "empty stderr is not absence" attestation_error_indicates_absence "$error_file"
 }
 
 valid_go_download_json() {
@@ -545,6 +606,7 @@ test_immutable_checkout() {
 
 export TEST_TMP
 export -f source_pr_json release_pr_json six_checks_json original_release_check_runs_json valid_tag_json valid_release_json
+export -f sbom_statement_json attestation_output_json wrong_issuer_attestation_error wrong_identity_attestation_error
 
 test_extended_contract_surface() {
   declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
@@ -783,6 +845,11 @@ test_preflight_conflict_guards() {
 
 test_signature_and_sbom_state() {
   local output="$TEST_TMP/signature-output"
+  local digest=sha256:849477b8c34a5c437b0a0d2dd61a64a407e86463e4bde3f3720c34763445af1c
+  local statement verified_output
+  statement=$(sbom_statement_json "$digest")
+  verified_output=$(attestation_output_json "$statement")
+
   (
     cosign() { return 0; }
     GITHUB_OUTPUT="$output"
@@ -806,13 +873,311 @@ test_signature_and_sbom_state() {
   )
   assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "missing SBOM state"
 
+  # Exact v3.1.5 stderr from run 51647384729: a signed image with no SPDX
+  # attestation is absent, not an unexpected error. Both identity filters agree.
+  output="$TEST_TMP/sbom-signature-only-output"
+  (
+    cosign() {
+      echo 'none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1' >&2
+      return 1
+    }
+    GITHUB_OUTPUT="$output"
+    sbom_state "$digest"
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "signature-only SBOM state"
+
+  # A valid expected-identity SPDX statement is accepted without an
+  # any-identity read and is bound to the exact image digest/predicate.
+  output="$TEST_TMP/sbom-valid-output"
+  (
+    cosign() {
+      if [[ "$*" == *'--certificate-identity-regexp'* ]]; then
+        echo 'unexpected any-identity read for valid SPDX' >&2
+        return 1
+      fi
+      printf '%s\n' "$verified_output"
+    }
+    GITHUB_OUTPUT="$output"
+    sbom_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid existing SBOM state"
+
+  # Any-identity success is conflict evidence only: it must never turn a wrong
+  # workflow identity into exists=false (generate) or exists=true (accept).
+  expect_failure "wrong-identity SBOM is not absence" bash -c "
+    source '$HELPER'
+    digest='$digest'
+    verified_output=\$(attestation_output_json \"\$(sbom_statement_json \"\$digest\")\")
+    cosign() {
+      if [[ \"\$*\" == *'--certificate-identity-regexp'* ]]; then
+        printf '%s\n' \"\$verified_output\"
+        return 0
+      fi
+      echo 'no matching attestations: failed to verify certificate identity' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-wrong-identity-output'
+    sbom_state \"\$digest\"
+  "
+  [ ! -e "$TEST_TMP/sbom-wrong-identity-output" ] || fail "wrong-identity SBOM produced a mutation decision"
+
+  # Real cosign v3.1.5 stderr where both expected and any-identity reads reject
+  # certificate identity/issuer must never become an SBOM generation decision.
+  wrong_issuer_attestation_error >"$TEST_TMP/sbom-wrong-issuer.err"
+  expect_failure "both SBOM reads reject wrong issuer" bash -c "
+    source '$HELPER'
+    cosign() {
+      echo call >>'$TEST_TMP/sbom-wrong-issuer.calls'
+      cat '$TEST_TMP/sbom-wrong-issuer.err' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-wrong-issuer-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-wrong-issuer-output" ] || fail "wrong-issuer SBOM produced exists output"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-wrong-issuer.calls")" "wrong-issuer SBOM read count"
+
+  wrong_identity_attestation_error >"$TEST_TMP/sbom-both-wrong-identity.err"
+  expect_failure "both SBOM reads reject wrong identity" bash -c "
+    source '$HELPER'
+    cosign() {
+      echo call >>'$TEST_TMP/sbom-both-wrong-identity.calls'
+      cat '$TEST_TMP/sbom-both-wrong-identity.err' >&2
+      return 1
+    }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-both-wrong-identity-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-both-wrong-identity-output" ] || fail "both-rejected SBOM identity produced exists output"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/sbom-both-wrong-identity.calls")" "both-rejected SBOM identity read count"
+
+  expect_failure "wrong-subject SBOM is rejected" bash -c "
+    source '$HELPER'
+    digest='$digest'
+    wrong_statement=\$(sbom_statement_json \"\$digest\" | jq '.subject[0].digest.sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"')
+    verified_output=\$(attestation_output_json \"\$wrong_statement\")
+    cosign() { printf '%s\n' \"\$verified_output\"; }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-wrong-subject-output'
+    sbom_state \"\$digest\"
+  "
+  [ ! -e "$TEST_TMP/sbom-wrong-subject-output" ] || fail "wrong-subject SBOM produced a mutation decision"
+
+  expect_failure "malformed verified SBOM output is rejected" bash -c "
+    source '$HELPER'
+    cosign() { echo 'not-json'; }
+    GITHUB_OUTPUT='$TEST_TMP/sbom-malformed-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/sbom-malformed-output" ] || fail "malformed SBOM produced a mutation decision"
+
+  expect_failure "unexpected SBOM API error" bash -c "
+    source '$HELPER'
+    cosign() { echo 'registry unavailable' >&2; return 1; }
+    GITHUB_OUTPUT='$TEST_TMP/unexpected-sbom-output'
+    sbom_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/unexpected-sbom-output" ] || fail "SBOM API failure produced a mutation decision"
+
   expect_failure "unexpected signature error" bash -c "
     source '$HELPER'
     cosign() { echo 'registry unavailable' >&2; return 1; }
     GITHUB_OUTPUT='$TEST_TMP/unexpected-signature-output'
     signature_state sha256:abc
   "
+
+  test_partial_publication_resume
 }
+
+# Compose the exact signed/no-SBOM partial state through two complete resume
+# passes. Mock binaries are invoked indirectly by the real state helpers.
+# shellcheck disable=SC2317
+test_partial_publication_resume() (
+  local digest=sha256:849477b8c34a5c437b0a0d2dd61a64a407e86463e4bde3f3720c34763445af1c
+  local workflow=1111111111111111111111111111111111111111
+  local state="$TEST_TMP/signed-image-partial-resume"
+  local expected_index expected_config sbom_statement sbom_output slsa_statement slsa_payload
+  mkdir -p "$state"
+
+  expected_index=$(jq -n '{manifests:[
+    {platform:{os:"linux",architecture:"amd64"}},
+    {platform:{os:"linux",architecture:"arm64"}},
+    {platform:{os:"unknown",architecture:"unknown"}}
+  ]}')
+  expected_config=$(jq -n --arg sha "$EXPECTED_RELEASE_COMMIT" \
+    '{config:{Labels:{"org.opencontainers.image.revision":$sha}}}')
+  sbom_statement=$(sbom_statement_json "$digest")
+  sbom_output=$(attestation_output_json "$sbom_statement")
+  slsa_statement=$(jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" --arg workflow "$workflow" '{
+    subject:[{name:$image,digest:{sha256:$digest}}],
+    predicate:{
+      builder:{id:"https://github.com/slsa-framework/slsa-github-generator/.github/workflows/generator_container_slsa3.yml@refs/tags/v2.1.0"},
+      invocation:{configSource:{
+        uri:"git+https://github.com/7K-Inari/inari-agent@refs/heads/main.git",
+        digest:{sha1:$workflow},
+        entryPoint:".github/workflows/release.yml"
+      }}
+    }
+  }')
+  slsa_payload=$(printf '%s' "$slsa_statement" | base64 -w0)
+
+  echo expected >"$state/install.yaml"
+  make_chart_archive "$state/chart-source" "$state/chart.tgz" 'version: 0.7.2'
+  EXPECTED_INSTALL="$state/install.yaml"
+  EXPECTED_CHART_TGZ="$state/chart.tgz"
+  GITHUB_SHA="$workflow"
+  SLSA_COSIGN=legacy_cosign
+
+  crane() {
+    case "$1" in
+      digest) printf '%s\n' "$digest" ;;
+      manifest) printf '%s\n' "$expected_index" ;;
+      config) printf '%s\n' "$expected_config" ;;
+      *) return 1 ;;
+    esac
+  }
+
+  cosign() {
+    if [ "$1" = verify ]; then
+      return 0
+    fi
+    if [ "$1" = sign ]; then
+      echo image-sign >>"$state/mutations.log"
+      return 1
+    fi
+    if [ "$1" = attest ]; then
+      echo sbom-attest >>"$state/mutations.log"
+      : >"$state/sbom.valid"
+      return 0
+    fi
+    if [[ "$*" == *'--type spdxjson'* ]]; then
+      if [ -f "$state/sbom.valid" ]; then
+        printf '%s\n' "$sbom_output"
+        return 0
+      fi
+      echo 'none of the attestations matched the predicate type: spdxjson, found: https://sigstore.dev/cosign/sign/v1' >&2
+      return 1
+    fi
+    if [[ "$*" == *'--type slsaprovenance'* ]]; then
+      echo 'no matching attestations: none of the attestations matched the predicate type' >&2
+      return 1
+    fi
+    return 1
+  }
+
+  legacy_cosign() {
+    if [ -f "$state/slsa.valid" ]; then
+      jq -n --arg payload "$slsa_payload" '{payload:$payload}'
+      return 0
+    fi
+    echo 'no matching attestations' >&2
+    return 1
+  }
+
+  gh() {
+    if [ "$1 $2" = 'release download' ]; then
+      if [ ! -f "$state/install.published" ]; then
+        echo 'no assets match' >&2
+        return 1
+      fi
+      local dir
+      while [ $# -gt 0 ]; do
+        if [ "$1" = --dir ]; then dir=$2; break; fi
+        shift
+      done
+      cp "$EXPECTED_INSTALL" "$dir/install.yaml"
+      return 0
+    fi
+    if [ "$1 $2" = 'release upload' ]; then
+      echo install-upload >>"$state/mutations.log"
+      : >"$state/install.published"
+      return 0
+    fi
+    return 1
+  }
+
+  helm() {
+    case "$1" in
+      pull)
+        if [ ! -f "$state/chart.published" ]; then
+          echo 'not found' >&2
+          return 1
+        fi
+        local dir
+        while [ $# -gt 0 ]; do
+          if [ "$1" = --destination ]; then dir=$2; break; fi
+          shift
+        done
+        cp "$EXPECTED_CHART_TGZ" "$dir/inari-agent-0.7.2.tgz"
+        ;;
+      registry) return 0 ;;
+      push)
+        echo chart-push >>"$state/mutations.log"
+        : >"$state/chart.published"
+        ;;
+      lint) return 0 ;;
+      template)
+        printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+        printf 'image: "%s:%s"\n' "$EXPECTED_IMAGE" "$EXPECTED_TAG"
+        ;;
+      *) return 1 ;;
+    esac
+  }
+
+  run_image_resume_stage() {
+    local image_output="$state/image-state.out"
+    local signature_output="$state/signature-state.out"
+    local sbom_output_file="$state/sbom-state.out"
+    local provenance_output="$state/provenance-state.out"
+    : >"$image_output"
+    : >"$signature_output"
+    : >"$sbom_output_file"
+    : >"$provenance_output"
+
+    GITHUB_OUTPUT="$image_output" image_state
+    if [ "$(grep '^exists=' "$image_output" | cut -d= -f2)" = false ]; then
+      echo image-build-push >>"$state/mutations.log"
+    fi
+
+    GITHUB_OUTPUT="$signature_output" signature_state "$digest"
+    if [ "$(grep '^exists=' "$signature_output" | cut -d= -f2)" = false ]; then
+      cosign sign --yes "$EXPECTED_IMAGE@$digest"
+    fi
+
+    GITHUB_OUTPUT="$sbom_output_file" sbom_state "$digest"
+    if [ "$(grep '^exists=' "$sbom_output_file" | cut -d= -f2)" = false ]; then
+      echo sbom-generate >>"$state/mutations.log"
+      cosign attest --yes --predicate sbom.spdx.json --type spdxjson "$EXPECTED_IMAGE@$digest"
+    fi
+
+    GITHUB_OUTPUT="$provenance_output" provenance_state "$digest"
+    if [ "$(grep '^exists=' "$provenance_output" | cut -d= -f2)" = false ]; then
+      echo slsa-generate >>"$state/mutations.log"
+      : >"$state/slsa.valid"
+    fi
+  }
+
+  run_image_resume_stage
+  run_image_resume_stage
+
+  assert_eq 1 "$(grep -c '^sbom-generate$' "$state/mutations.log")" "composed SBOM generation count"
+  assert_eq 1 "$(grep -c '^sbom-attest$' "$state/mutations.log")" "composed SBOM attestation count"
+  assert_eq 1 "$(grep -c '^slsa-generate$' "$state/mutations.log")" "composed SLSA generation count"
+  if grep -Eq '^(image-build-push|image-sign)$' "$state/mutations.log"; then
+    fail "composed resume rebuilt/repushed or re-signed the existing image"
+  fi
+
+  reconcile_install_asset
+  reconcile_chart
+  reconcile_install_asset
+  reconcile_chart
+  assert_eq 1 "$(grep -c '^install-upload$' "$state/mutations.log")" "composed install upload count"
+  assert_eq 1 "$(grep -c '^chart-push$' "$state/mutations.log")" "composed chart push count"
+  assert_eq 1 "$(grep -c '^sbom-attest$' "$state/mutations.log")" "composed rerun added no SBOM duplicate"
+  assert_eq 1 "$(grep -c '^slsa-generate$' "$state/mutations.log")" "composed rerun added no SLSA duplicate"
+
+  run_final_verifier_mock legacy "$slsa_payload" "$digest" "$workflow" "$state/final.json"
+  grep -Fq '"result": "verified"' "$state/final.json" || fail "composed partial resume failed final verification"
+)
 
 # Mock binaries and no-op tool requirements are invoked indirectly by the helper.
 # shellcheck disable=SC2317
@@ -966,6 +1331,76 @@ test_provenance_state() {
   ) >"$TEST_TMP/provenance-wrong-identity.log" 2>&1; then
     fail "wrong-identity legacy provenance was accepted"
   fi
+
+  # Both legacy expected/any reads rejecting with the real certificate errors
+  # is a conflict, never absence. Current-storage fallback must not be reached.
+  wrong_issuer_attestation_error >"$TEST_TMP/slsa-wrong-issuer.err"
+  expect_failure "both SLSA reads reject wrong issuer" bash -c "
+    source '$HELPER'
+    legacy_cosign() {
+      echo call >>'$TEST_TMP/slsa-wrong-issuer.calls'
+      cat '$TEST_TMP/slsa-wrong-issuer.err' >&2
+      return 1
+    }
+    cosign() { echo unexpected >>'$TEST_TMP/slsa-wrong-issuer-current.calls'; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT='$TEST_TMP/slsa-wrong-issuer-output'
+    GITHUB_SHA='$workflow'
+    provenance_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/slsa-wrong-issuer-output" ] || fail "wrong-issuer SLSA produced exists output"
+  [ ! -e "$TEST_TMP/slsa-wrong-issuer-current.calls" ] || fail "wrong-issuer SLSA unexpectedly used current fallback"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-wrong-issuer.calls")" "wrong-issuer SLSA read count"
+
+  wrong_identity_attestation_error >"$TEST_TMP/slsa-both-wrong-identity.err"
+  expect_failure "both SLSA reads reject wrong identity" bash -c "
+    source '$HELPER'
+    legacy_cosign() {
+      echo call >>'$TEST_TMP/slsa-both-wrong-identity.calls'
+      cat '$TEST_TMP/slsa-both-wrong-identity.err' >&2
+      return 1
+    }
+    cosign() { echo unexpected >>'$TEST_TMP/slsa-both-wrong-identity-current.calls'; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT='$TEST_TMP/slsa-both-wrong-identity-output'
+    GITHUB_SHA='$workflow'
+    provenance_state '$digest'
+  "
+  [ ! -e "$TEST_TMP/slsa-both-wrong-identity-output" ] || fail "both-rejected SLSA identity produced exists output"
+  [ ! -e "$TEST_TMP/slsa-both-wrong-identity-current.calls" ] || fail "both-rejected SLSA identity unexpectedly used current fallback"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-both-wrong-identity.calls")" "both-rejected SLSA identity read count"
+
+  # Real v3 wording on a signature-only image: the expected generator identity
+  # rejects the signature certificate, then any-identity explicitly proves the
+  # SLSA predicate absent. Only that independent predicate evidence is absence.
+  printf '%s\n' \
+    'Error: no matching attestations: failed to verify certificate identity: no matching CertificateIdentity found, last error: expected SAN value to match regex "^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@", got "https://github.com/7K-Inari/inari-agent/.github/workflows/release.yml@refs/heads/main"' \
+    'error during command execution: no matching attestations: failed to verify certificate identity' >"$TEST_TMP/slsa-current-identity.err"
+  printf '%s\n' \
+    'Error: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1' \
+    'error during command execution: none of the attestations matched the predicate type: slsaprovenance, found: https://sigstore.dev/cosign/sign/v1' >"$TEST_TMP/slsa-current-absence.err"
+  output="$TEST_TMP/provenance-current-signature-only-output"
+  (
+    legacy_cosign() {
+      printf 'Error: no matching attestations: \nmain.go:74: error during command execution: no matching attestations: \n' >&2
+      return 1
+    }
+    cosign() {
+      echo call >>"$TEST_TMP/slsa-current-signature-only.calls"
+      if [[ "$*" == *'--certificate-identity-regexp .*'* ]]; then
+        cat "$TEST_TMP/slsa-current-absence.err" >&2
+      else
+        cat "$TEST_TMP/slsa-current-identity.err" >&2
+      fi
+      return 1
+    }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA="$workflow"
+    provenance_state "$digest"
+  )
+  assert_eq false "$(grep '^exists=' "$output" | cut -d= -f2)" "current signature-only SLSA absence"
+  assert_eq 2 "$(wc -l <"$TEST_TMP/slsa-current-signature-only.calls")" "current signature-only SLSA read count"
 
   # The v3-only failure mode cannot silently return to the old behavior.
   if (

@@ -588,21 +588,66 @@ signature_state() {
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
+validate_sbom_statements_json() {
+  local statements=$1 digest=$2
+  jq -e \
+    --arg image "$EXPECTED_IMAGE" \
+    --arg digest "${digest#sha256:}" \
+    --arg predicate 'https://spdx.dev/Document' '
+    any(.[];
+      (any(.subject[]?; .name == $image and .digest.sha256 == $digest)) and
+      .predicateType == $predicate
+    )
+  ' <<<"$statements" >/dev/null || {
+    fail "SBOM attestation does not bind the released image digest and SPDX predicate"
+    return 1
+  }
+}
+
 sbom_state() {
-  require_commands cosign
-  local digest=$1 exists=false error
+  require_commands cosign jq
+  local digest=$1 exists=false output error any_output any_error statements
+  output=$(mktemp)
   error=$(mktemp)
+  any_output=$(mktemp)
+  any_error=$(mktemp)
+
   if cosign verify-attestation --type spdxjson \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity "$RELEASE_WORKFLOW_IDENTITY" \
-      "$EXPECTED_IMAGE@$digest" >/dev/null 2>"$error"; then
+      "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
+    statements=$(decode_attestation_output "$output") || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "could not decode verified SBOM attestation"
+      return 1
+    }
+    validate_sbom_statements_json "$statements" "$digest" || {
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      return 1
+    }
     exists=true
-  elif ! grep -Eqi 'no matching attestations|no attestations found|attestation not found' "$error"; then
-    cat "$error" >&2
-    fail "SBOM attestation verification failed for an unexpected reason"
-    return 1
+  else
+    # An any-identity success proves a conflicting SBOM exists; it is never
+    # accepted as release evidence. Only matching absence errors from both
+    # identity filters confirm that generation is safe.
+    if cosign verify-attestation --type spdxjson \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-identity-regexp '.*' \
+        "$EXPECTED_IMAGE@$digest" >"$any_output" 2>"$any_error"; then
+      cat "$error" >&2
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "SBOM attestation exists but its release workflow identity does not match"
+      return 1
+    fi
+    if ! attestation_error_indicates_absence "$error" ||
+        ! attestation_error_indicates_absence "$any_error"; then
+      cat "$error" "$any_error" >&2
+      rm -f "$output" "$error" "$any_output" "$any_error"
+      fail "SBOM attestation verification failed for an unexpected reason"
+      return 1
+    fi
   fi
-  rm -f "$error"
+  rm -f "$output" "$error" "$any_output" "$any_error"
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
@@ -707,7 +752,7 @@ normal_release_outputs() {
   } >>"$output"
 }
 
-decode_slsa_output() {
+decode_attestation_output() {
   local output=$1
   jq -R -s '
     [scan("\"payload\"\\s*:\\s*\"([^\"]+)\"") |
@@ -738,9 +783,34 @@ require_slsa_cosign() {
   }
 }
 
-slsa_error_indicates_absence() {
+attestation_error_indicates_predicate_absence() {
   local error=$1
-  grep -Eqi 'no matching attestations|no attestations found|attestation not found|none of the attestations matched (the )?predicate type' "$error"
+  grep -Eqi 'none of the attestations matched (the )?predicate type' "$error"
+}
+
+attestation_error_indicates_identity_failure() {
+  local error=$1
+  grep -Eqi 'failed to verify certificate identity|no matching CertificateIdentity' "$error"
+}
+
+attestation_error_indicates_absence() {
+  local error=$1
+  # Every non-empty stderr line must be allowlisted absence evidence. Bare
+  # phrases permit only an optional trailing colon and reviewed cosign prefixes;
+  # predicate mismatches permit the trailing list of other predicate types.
+  # Certificate explanations, registry errors, and mixed valid/error output fail.
+  local pattern='^[[:space:]]*((Error: |error during command execution: |main.go:[0-9]+: error during command execution: |no matching attestations: )*)(none of the attestations matched (the )?predicate type.*|(no matching attestations|no attestations found|attestation not found):?)[[:space:]]*$'
+  awk -v pattern="$pattern" '
+    /^[[:space:]]*$/ { next }
+    {
+      if ($0 ~ pattern) found = 1
+      else invalid = 1
+    }
+    END {
+      if (found && !invalid) exit 0
+      exit 1
+    }
+  ' "$error"
 }
 
 # Return 0 for a valid statement, 2 for confirmed absence, and 1 for every
@@ -759,7 +829,7 @@ slsa_verify_with_binary() {
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
       --certificate-identity-regexp "$SLSA_GENERATOR_IDENTITY_RE" \
       "$EXPECTED_IMAGE@$digest" >"$output" 2>"$error"; then
-    statements=$(decode_slsa_output "$output") || {
+    statements=$(decode_attestation_output "$output") || {
       rm -f "$output" "$error" "$any_output" "$any_error"
       fail "could not decode verified SLSA attestation"
       return 1
@@ -782,7 +852,18 @@ slsa_verify_with_binary() {
     return 1
   fi
 
-  if slsa_error_indicates_absence "$error" && slsa_error_indicates_absence "$any_error"; then
+  if attestation_error_indicates_absence "$error" && attestation_error_indicates_absence "$any_error"; then
+    rm -f "$output" "$error" "$any_output" "$any_error"
+    return 2
+  fi
+
+  # Cosign v3 can reject the generator identity on a signature-only image
+  # before evaluating the predicate. Only an explicit any-identity predicate
+  # mismatch independently proves absence here; both identity failures and all
+  # registry/malformed/ambiguous errors remain fatal.
+  if attestation_error_indicates_identity_failure "$error" &&
+      attestation_error_indicates_predicate_absence "$any_error" &&
+      attestation_error_indicates_absence "$any_error"; then
     rm -f "$output" "$error" "$any_output" "$any_error"
     return 2
   fi

@@ -54,6 +54,8 @@ require_literal "$workflow" 'org.opencontainers.image.revision='
 require_literal "$workflow" 'git archive "$SHA"'
 require_literal "$workflow" 'context: ${{ steps.release-context.outputs.path }}'
 require_literal "$workflow" "steps.image-state.outputs.exists == 'false'"
+require_literal "$workflow" "steps.signature.outputs.exists == 'false'"
+require_literal "$workflow" "steps.sbom.outputs.exists == 'false'"
 require_literal "$workflow" 'needs.image.outputs.provenance_exists'
 require_literal "$workflow" 'cosign-release: v3.1.5'
 require_literal "$workflow" 'cosign-release: v2.2.3'
@@ -111,6 +113,8 @@ require_literal "$runbook" 'cosign@v2.2.3'
 require_literal "$runbook" 'refs/heads/main'
 require_literal "$runbook" 'go mod download -json'
 require_literal "$runbook" 'Preserve #106 for the next release'
+require_literal "$runbook" 'Deterministic correction after partial publication'
+require_literal "$runbook" '51647384729'
 require_literal "$runbook" 'gh pr view 106'
 require_literal "$runbook" 'The user—not the agent—must merge'
 if grep -Eq 'gh[[:space:]]+pr[[:space:]]+close[[:space:]]+106' "$runbook"; then
