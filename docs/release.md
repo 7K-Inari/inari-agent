@@ -275,17 +275,30 @@ stops recovery for a new reviewed incident decision.
 
 Run `51647384729` created the exact v0.7.2 tag/Release and signed multi-arch image, then failed
 deterministically at SBOM inspection because cosign's signature-only predicate-mismatch response
-was misclassified as an unexpected error. SBOM/SLSA generation and manifests/chart reconciliation
-did not complete. This is partial publication, not successful G1 verification.
+was misclassified as an unexpected error. Run `51666414468` reused that image and signature,
+generated the SBOM and SLSA provenance, then failed when the assetless Release caused gh to print
+`no assets to download`, which the install-asset inspection did not recognize as absence. Neither
+install.yaml upload nor chart push ran. These are partial publication states, not successful G1
+verification.
 
 A same-run full rerun is only for transient failures with unchanged automation: its immutable
 recovery-tools checkout cannot acquire a helper fix. A deterministic correction requires a new
 reviewed forward PR with exact-head CI and same-head maintainer/admin approval. After the USER merges
-it, the USER makes a **new** explicit fixed-target `workflow_dispatch` on the new `main`; the earlier
-run supplies recovery provenance. Do not use the initial-only no-tag assertion for this resume—the
-existing tag, Release, image, and signature must match the fixed evidence and are reused, while only
-missing stages reconcile. There is no hidden retry, new target, manual tag, artifact deletion, image
-rebuild/repush, or duplicate attestation.
+it, the USER makes a **new** explicit fixed-target `workflow_dispatch` on the new `main`; earlier
+runs supply recovery provenance. The helper accepts SLSA from the current run or from run
+`51666414468` only after fetching that run and verifying its exact head
+`fd0c92b3523e99afb388e9a773924cc7c266a486`, `workflow_dispatch` event, release.yml path, main
+branch, and same-repository metadata. The statement must also retain the required image subject,
+generator identity, repository URI, and entry point. Arbitrary/unknown SHAs, push/non-main runs,
+other workflows/repositories, and API failures are rejected. Local `RUN_ID` verification applies
+the same qualifying-run checks. This reuses existing SLSA without a duplicate generator call.
+
+Do not use the initial-only no-tag assertion for this resume. The existing tag, Release, image,
+signature, SBOM, and reviewed prior SLSA must match the fixed evidence and are reused, while only
+missing install/chart stages reconcile. Expected absence accepts only complete known gh asset lines
+or the exact OCI chart reference's real not-found/manifest-unknown response. Generic `not found`,
+HTTP/API/authentication failures, and mixed absence/error output are not absence. There is no hidden
+retry, new target, manual tag, artifact deletion, image rebuild/repush, or duplicate attestation.
 
 ### Independent public verification
 
@@ -356,10 +369,15 @@ cosign verify-attestation --type spdxjson \
   "$IMAGE@$DIGEST"
 ```
 
-SLSA's `configSource` describes the **actual recovery workflow run**, which may have a later merge
-SHA; it is not a backdated f5ba2e push event. The verifier checks that actual source plus the image
-subject digest. The full-SHA checkout assertions and the signed OCI revision labels bind the built
-image to f5ba2e. Never spoof the generator's GitHub context.
+SLSA's `configSource` describes the **actual recovery workflow run that generated the attestation**,
+which may have a later merge SHA; it is not a backdated f5ba2e push event. After run `51666414468`,
+the verifier accepts either the current qualifying run's source or that prior run's exact reviewed
+`fd0c92b` source after the run-metadata checks above, together with the required image subject
+digest, generator identity, repository, and entry point. Decoded v0.7.1 and v0.7.2 attestations both
+use the exact builder `generator_container_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a`;
+the verifier requires that full generator identity/ref, not a prefix, tag, or lookalike suffix.
+The full-SHA checkout assertions and the
+signed OCI revision labels bind the built image to f5ba2e. Never spoof the generator's GitHub context.
 
 Go resolution must use the public proxy and sumdb without a private/direct fallback. Require the
 requested version, exact full `Origin.Hash`, and authenticated module/content checksums. Record the
