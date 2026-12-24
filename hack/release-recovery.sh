@@ -8,6 +8,7 @@ readonly EXPECTED_RELEASE_COMMIT=f5ba2e49bec00cb4cc08f554ca63424208ce578b
 readonly EXPECTED_RELEASE_TREE=9286d25b5b98ff5b506853d08ec774a32c25d3fc
 readonly EXPECTED_SOURCE_MERGE=707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
 readonly EXPECTED_RELEASE_PR_HEAD=da731ee0d729ee97bc3b50802507704a0abded59
+readonly EXPECTED_RELEASE_PR_BRANCH=release-please--branches--main
 readonly EXPECTED_VERSION=0.7.2
 readonly EXPECTED_TAG=v0.7.2
 readonly EXPECTED_CONFIRMATION="PUBLISH v0.7.2 AT $EXPECTED_RELEASE_COMMIT"
@@ -97,23 +98,36 @@ validate_source_pr_json() {
   validate_checks_json "$json" "source PR #110"
 }
 
+validate_original_release_checks_json() {
+  local json=$1
+  jq -e --arg head "$EXPECTED_RELEASE_PR_HEAD" '
+    [.check_runs[]? | select(.head_sha == $head)] as $checks |
+    ["lint", "test", "build", "helm-chart", "footprint-guard", "kind-e2e"] |
+    all(. as $name |
+      [$checks[] | select(.name == $name)] as $matching |
+      ($matching | length == 1) and
+      any($matching[]; .status == "completed" and .conclusion == "success"))
+  ' <<<"$json" >/dev/null || {
+    fail "original release PR head da731ee lacks exactly one successful historical run of each required check"
+    return 1
+  }
+}
+
 validate_release_pr_json() {
-  local json=$1 resume=$2 associated=$3
-  jq -e --arg head "$EXPECTED_RELEASE_PR_HEAD" \
-    --arg resume "$resume" --arg associated "$associated" '
-    .number == 106 and .baseRefName == "main" and
+  local json=$1 resume=$2
+  jq -e --arg branch "$EXPECTED_RELEASE_PR_BRANCH" --arg resume "$resume" '
+    .number == 106 and .baseRefName == "main" and .headRefName == $branch and
     .mergeCommit == null and .mergedAt == null and
     (if $resume == "true" then
-       (.state == "OPEN" or .state == "CLOSED") and $associated == "true"
+       (.state == "OPEN" or .state == "CLOSED")
      else
-       .state == "OPEN" and .headRefOid == $head and
+       .state == "OPEN" and
        any(.labels[]?; .name == "autorelease: pending")
      end)
   ' <<<"$json" >/dev/null || {
-    fail "release PR #106 state/head is not the reviewed unmerged evidence"
+    fail "current release PR #106 is not the expected unmerged release-please branch state"
     return 1
   }
-  validate_checks_json "$json" "release PR #106"
 }
 
 extract_release_notes() {
@@ -402,9 +416,9 @@ preflight() {
   git fetch --no-tags origin "$EXPECTED_RELEASE_PR_HEAD"
   assert_release_commit
 
-  local source_pr release_pr associated=false resume=false
+  local source_pr release_pr original_checks resume=false
   source_pr=$(gh pr view 110 --json number,state,baseRefName,mergeCommit,mergedAt,statusCheckRollup)
-  release_pr=$(gh pr view 106 --json number,state,baseRefName,headRefOid,mergeCommit,mergedAt,labels,statusCheckRollup)
+  release_pr=$(gh pr view 106 --json number,state,baseRefName,headRefName,mergeCommit,mergedAt,labels)
   validate_source_pr_json "$source_pr"
 
   gh api "repos/$EXPECTED_REPOSITORY/actions/runs?head_sha=$EXPECTED_RELEASE_COMMIT&per_page=100" |
@@ -445,15 +459,10 @@ preflight() {
     assert_current_release_valid "$notes_file"
   fi
 
-  if [ "$resume" = true ] && [ "$(jq -r .headRefOid <<<"$release_pr")" != "$EXPECTED_RELEASE_PR_HEAD" ]; then
-    if gh api "repos/$EXPECTED_REPOSITORY/commits/$EXPECTED_RELEASE_PR_HEAD/pulls" |
-        jq -e 'any(.[]?; .number == 106)' >/dev/null; then
-      associated=true
-    fi
-  elif [ "$resume" = true ]; then
-    associated=true
-  fi
-  validate_release_pr_json "$release_pr" "$resume" "$associated"
+  original_checks=$(gh api \
+    "repos/$EXPECTED_REPOSITORY/commits/$EXPECTED_RELEASE_PR_HEAD/check-runs?per_page=100")
+  validate_original_release_checks_json "$original_checks"
+  validate_release_pr_json "$release_pr" "$resume"
   assert_no_newer_stable_release
   assert_no_orphaned_artifacts
 }
