@@ -1,51 +1,127 @@
 name: release
 
-# Detects a merged Release PR (release-please action self-detection — robust
-# under merge-commit and squash alike), creates tag + GitHub Release, then
-# runs verify/publish jobs gated on the action's outputs. No tag-push
-# triggers, no manual releases.
+# Normal releases are detected by release-please on a main push. The fixed
+# v0.7.2 workflow_dispatch path is reviewed recovery automation for the missed
+# f5ba2e push event; it is not a general-purpose manual release mechanism.
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Must be: PUBLISH v0.7.2 AT f5ba2e49bec00cb4cc08f554ca63424208ce578b"
+        required: true
+        type: string
 
 permissions:
   contents: write
   pull-requests: write
   issues: write
   packages: write
+  actions: read
   id-token: write # cosign keyless OIDC
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/7k-inari/inari-agent
   CHART_OCI: oci://ghcr.io/7k-inari/charts
+  RECOVERY_COMMIT: f5ba2e49bec00cb4cc08f554ca63424208ce578b
+  RECOVERY_TREE: 9286d25b5b98ff5b506853d08ec774a32c25d3fc
+  RECOVERY_VERSION: 0.7.2
+  RECOVERY_TAG: v0.7.2
+  RECOVERY_SOURCE_MERGE: 707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
+  RECOVERY_RELEASE_PR_HEAD: da731ee0d729ee97bc3b50802507704a0abded59
+  RECOVERY_CONFIRMATION: PUBLISH v0.7.2 AT f5ba2e49bec00cb4cc08f554ca63424208ce578b
 
 jobs:
   release:
     runs-on: ubuntu-latest
     outputs:
-      released: ${{ steps.rp.outputs.release_created }}
-      tag_name: ${{ steps.rp.outputs.tag_name }}
-      version: ${{ steps.rp.outputs.version }}
+      publish: ${{ steps.rp.outputs.release_created || steps.recovery.outputs.publish }}
+      tag_name: ${{ steps.rp.outputs.tag_name || steps.recovery.outputs.tag_name }}
+      version: ${{ steps.rp.outputs.version || steps.recovery.outputs.version }}
+      sha: ${{ steps.rp.outputs.sha || steps.recovery.outputs.sha }}
+      recovery: ${{ steps.recovery.outputs.publish || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
+        with:
+          fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+
+      - if: github.event_name == 'push'
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5
         id: rp
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
           skip-github-pull-request: true
 
+      - name: Bind a normal release to this push commit
+        if: github.event_name == 'push' && steps.rp.outputs.release_created == 'true'
+        run: |
+          set -euo pipefail
+          test "${{ steps.rp.outputs.sha }}" = "${{ github.sha }}"
+
+      - name: Guard fixed v0.7.2 recovery
+        id: recovery
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$RECOVERY_COMMIT" = f5ba2e49bec00cb4cc08f554ca63424208ce578b
+          test "$RECOVERY_TREE" = 9286d25b5b98ff5b506853d08ec774a32c25d3fc
+          test "$RECOVERY_VERSION" = 0.7.2
+          test "$RECOVERY_TAG" = v0.7.2
+          test "$RECOVERY_SOURCE_MERGE" = 707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
+          test "$RECOVERY_RELEASE_PR_HEAD" = da731ee0d729ee97bc3b50802507704a0abded59
+          test "$CONFIRMATION" = "$RECOVERY_CONFIRMATION"
+          $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh preflight
+          {
+            echo "publish=true"
+            echo "tag_name=$RECOVERY_TAG"
+            echo "version=$RECOVERY_VERSION"
+            echo "sha=$RECOVERY_COMMIT"
+          } >> "$GITHUB_OUTPUT"
+
   verify:
     needs: release
-    if: needs.release.outputs.released == 'true'
+    if: needs.release.outputs.publish == 'true'
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.release.outputs.sha }}
           fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert immutable release checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ needs.release.outputs.sha }}"
+          if [ "${{ needs.release.outputs.recovery }}" = true ]; then
+            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+          fi
 
       - name: Enforce semver version
         run: |
@@ -71,17 +147,106 @@ jobs:
       - run: go test ./... -coverprofile cover.out
       - run: hack/check-footprint_test.sh
 
-
-  image:
+  finalize-release:
     needs: [release, verify]
-    if: needs.release.outputs.released == 'true'
+    if: needs.release.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
     env:
       TAG: ${{ needs.release.outputs.tag_name }}
+      SHA: ${{ needs.release.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert immutable release checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          if [ "${{ needs.release.outputs.recovery }}" = true ]; then
+            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+          fi
+
+      - name: Validate normal release-please publication
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" --jq .object.sha)" = "$SHA"
+          gh api "repos/${{ github.repository }}/releases/tags/$TAG" |
+            jq -e --arg sha "$SHA" --arg tag "$TAG" \
+              '.target_commitish == $sha and .tag_name == $tag and .draft == false and .prerelease == false'
+
+      - name: Create or reconcile fixed v0.7.2 Release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh finalize-release
+
+  image:
+    needs: [release, finalize-release]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+      provenance_exists: ${{ steps.provenance-state.outputs.exists || 'false' }}
+    env:
+      TAG: ${{ needs.release.outputs.tag_name }}
+      SHA: ${{ needs.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert immutable release checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          if [ "${{ needs.release.outputs.recovery }}" = true ]; then
+            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+          fi
+
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install crane v0.20.7 for recovery inspection
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Inspect existing recovery image
+        id: image-state
+        if: github.event_name == 'workflow_dispatch'
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh image-state
+
+      - name: Create clean immutable release build context
+        id: release-context
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/release-context"
+          mkdir -p "$context"
+          git archive "$SHA" | tar -x -C "$context"
+          echo "path=$context" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
@@ -103,36 +268,85 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Build and push (multi-arch)
         id: build
+        if: github.event_name == 'push' || steps.image-state.outputs.exists == 'false'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: .
+          context: ${{ steps.release-context.outputs.path }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: VERSION=${{ env.TAG }}
-          labels: org.opencontainers.image.source=https://github.com/7K-Inari/inari-agent
+          labels: |
+            org.opencontainers.image.source=https://github.com/7K-Inari/inari-agent
+            org.opencontainers.image.revision=${{ needs.release.outputs.sha }}
+
+      - name: Validate newly built recovery image
+        id: image-after
+        if: github.event_name == 'workflow_dispatch' && steps.image-state.outputs.exists == 'false'
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh image-state
+
+      - name: Recheck recovery guards before signing or attesting
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh preflight
+
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Inspect recovery image signature
+        id: signature
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh signature-state "$DIGEST"
+
       - name: Keyless-sign image digest
-        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+        if: github.event_name == 'push' || steps.signature.outputs.exists == 'false'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Inspect recovery SBOM attestation
+        id: sbom
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh sbom-state "$DIGEST"
+
       - name: Generate SBOM
+        if: github.event_name == 'push' || steps.sbom.outputs.exists == 'false'
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          image: "${{ env.IMAGE }}@${{ steps.build.outputs.digest }}"
+          image: "${{ env.IMAGE }}@${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}"
           format: spdx-json
           output-file: sbom.spdx.json
           upload-artifact: false
       - name: Attest SBOM
-        run: cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${IMAGE}@${{ steps.build.outputs.digest }}"
+        if: github.event_name == 'push' || steps.sbom.outputs.exists == 'false'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+        run: cosign attest --yes --predicate sbom.spdx.json --type spdxjson "${IMAGE}@${DIGEST}"
       - name: Upload SBOM artifact
+        if: github.event_name == 'push' || steps.sbom.outputs.exists == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sbom
           path: sbom.spdx.json
 
+      - name: Inspect recovery SLSA provenance
+        id: provenance-state
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh provenance-state "$DIGEST"
+
   provenance:
     needs: [release, image]
-    if: needs.release.outputs.released == 'true'
+    if: >-
+      needs.release.outputs.publish == 'true' &&
+      (github.event_name == 'push' || needs.image.outputs.provenance_exists != 'true')
     permissions:
       actions: read
       id-token: write
@@ -154,13 +368,33 @@ jobs:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
 
   manifests:
-    needs: [release, verify, image]
-    if: needs.release.outputs.released == 'true'
+    needs: [release, finalize-release, image]
+    if: needs.release.outputs.publish == 'true'
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.release.outputs.tag_name }}
+      SHA: ${{ needs.release.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert immutable release checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHA"
+          if [ "${{ needs.release.outputs.recovery }}" = true ]; then
+            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+          fi
+
       - name: Set up kustomize v5.4.3
         run: |
           curl -fsSL -o kustomize.tgz \
@@ -170,20 +404,88 @@ jobs:
           mv kustomize "$HOME/.local/bin/"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
-      - name: Render install manifest pinned to the release image
+
+      - name: Reconcile recovery install manifest and OCI chart
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh reconcile-manifests
+
+      - name: Render normal release install manifest
+        if: github.event_name == 'push'
         run: |
           make manifests
           # Pin the rendered manifest to the released image tag.
           sed -i "s|ghcr.io/7k-inari/inari-agent:latest|${IMAGE}:${TAG}|" dist/install.yaml
           hack/check-footprint.sh --manifest dist/install.yaml
-      - name: Package and push Helm chart (OCI)
+      - name: Package and push normal release Helm chart (OCI)
+        if: github.event_name == 'push'
         run: |
           sed -i "s/^version:.*/version: ${TAG#v}/" charts/inari-agent/Chart.yaml
           sed -i "s/^appVersion:.*/appVersion: \"${TAG}\"/" charts/inari-agent/Chart.yaml
           helm package charts/inari-agent -d dist
           helm registry login ghcr.io -u ${{ github.actor }} -p ${{ secrets.GITHUB_TOKEN }}
           helm push dist/inari-agent-${TAG#v}.tgz "$CHART_OCI"
-      - name: Attach install manifest to GitHub Release
+      - name: Attach normal release install manifest
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$TAG" dist/install.yaml --clobber
+        run: gh release upload "$TAG" dist/install.yaml
+
+  verify-publication:
+    needs: [release, verify, finalize-release, image, provenance, manifests]
+    if: >-
+      always() && needs.release.outputs.publish == 'true' &&
+      needs.release.outputs.recovery == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every publication stage or validated prior provenance
+        run: |
+          set -euo pipefail
+          test "${{ needs.release.result }}" = success
+          test "${{ needs.verify.result }}" = success
+          test "${{ needs.finalize-release.result }}" = success
+          test "${{ needs.image.result }}" = success
+          test "${{ needs.manifests.result }}" = success
+          case "${{ needs.provenance.result }}" in
+            success) ;;
+            skipped) test "${{ needs.image.outputs.provenance_exists }}" = true ;;
+            *) exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout reviewed recovery tools
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: .recovery-tools
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Install crane v0.20.7
+        run: |
+          go install github.com/google/go-containerregistry/cmd/crane@v0.20.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Set up kustomize v5.4.3
+        run: |
+          curl -fsSL -o kustomize.tgz \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.4.3/kustomize_v5.4.3_linux_amd64.tar.gz"
+          tar -xzf kustomize.tgz
+          mkdir -p "$HOME/.local/bin"
+          mv kustomize "$HOME/.local/bin/"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+      - name: Verify all public v0.7.2 evidence
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh verify

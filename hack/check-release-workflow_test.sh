@@ -2,17 +2,88 @@
 set -euo pipefail
 
 workflow=".github/workflows/release.yml"
-if ! grep -Eq '^[[:space:]]+compile-generator:[[:space:]]+true[[:space:]]*$' "$workflow"; then
-  echo "SLSA provenance must compile its generator when the workflow is pinned by commit SHA" >&2
+ci=".github/workflows/ci.yaml"
+
+fail() {
+  echo "$*" >&2
   exit 1
+}
+
+require_literal() {
+  local file=$1 text=$2
+  grep -Fq -- "$text" "$file" || fail "Missing required text in $file: $text"
+}
+
+if ! grep -Eq '^[[:space:]]+compile-generator:[[:space:]]+true[[:space:]]*$' "$workflow"; then
+  fail "SLSA provenance must compile its generator when the workflow is pinned by commit SHA"
 fi
 
 repair=".github/workflows/repair-provenance.yml"
 if [ ! -f "$repair" ]; then
-  echo "Missing provenance-only repair workflow for an existing image digest" >&2
-  exit 1
+  fail "Missing provenance-only repair workflow for an existing image digest"
 fi
 if ! grep -Eq '^[[:space:]]+compile-generator:[[:space:]]+true[[:space:]]*$' "$repair"; then
-  echo "Provenance repair must also compile the SHA-pinned generator" >&2
-  exit 1
+  fail "Provenance repair must also compile the SHA-pinned generator"
 fi
+
+# Fixed-target recovery contract. This workflow intentionally has no PR trigger.
+if grep -Eq '^[[:space:]]+pull_request:' "$workflow"; then
+  fail "release.yml must never run publication from pull_request"
+fi
+require_literal "$workflow" 'workflow_dispatch:'
+require_literal "$workflow" 'confirmation:'
+require_literal "$workflow" 'PUBLISH v0.7.2 AT f5ba2e49bec00cb4cc08f554ca63424208ce578b'
+require_literal "$workflow" 'RECOVERY_COMMIT: f5ba2e49bec00cb4cc08f554ca63424208ce578b'
+require_literal "$workflow" 'RECOVERY_TREE: 9286d25b5b98ff5b506853d08ec774a32c25d3fc'
+require_literal "$workflow" 'RECOVERY_VERSION: 0.7.2'
+require_literal "$workflow" 'RECOVERY_TAG: v0.7.2'
+require_literal "$workflow" 'group: release-main'
+require_literal "$workflow" 'cancel-in-progress: false'
+require_literal "$workflow" 'actions: read'
+require_literal "$workflow" 'skip-github-pull-request: true'
+require_literal "$workflow" "if: github.event_name == 'push'"
+require_literal "$workflow" "if: github.event_name == 'workflow_dispatch'"
+require_literal "$workflow" 'hack/release-recovery.sh preflight'
+require_literal "$workflow" 'hack/release-recovery.sh finalize-release'
+require_literal "$workflow" 'finalize-release:'
+require_literal "$workflow" 'verify-publication:'
+require_literal "$workflow" 'hack/release-recovery.sh verify'
+require_literal "$workflow" 'org.opencontainers.image.revision='
+require_literal "$workflow" 'git archive "$SHA"'
+require_literal "$workflow" 'context: ${{ steps.release-context.outputs.path }}'
+require_literal "$workflow" "steps.image-state.outputs.exists == 'false'"
+require_literal "$workflow" 'needs.image.outputs.provenance_exists'
+
+# Recovery tools come from the reviewed workflow commit in a separate checkout;
+# the f5ba2e source tree intentionally predates the helper.
+require_literal "$workflow" 'path: .recovery-tools'
+tool_checkout_count=$(grep -Fc 'ref: ${{ github.sha }}' "$workflow")
+[ "$tool_checkout_count" -ge 5 ] || fail "each downstream recovery job needs an immutable recovery-tools checkout"
+require_literal "$workflow" '.recovery-tools/hack/release-recovery.sh'
+
+# verify/finalize/image/manifests/final verification all check out the release
+# output SHA, never the later dispatch merge commit by default.
+checkout_count=$(grep -Fc 'ref: ${{ needs.release.outputs.sha }}' "$workflow")
+[ "$checkout_count" -ge 5 ] || fail "expected at least five immutable release-SHA checkouts, got $checkout_count"
+full_fetch_count=$(grep -Fc 'fetch-depth: 0' "$workflow")
+[ "$full_fetch_count" -ge 6 ] || fail "expected full history for preflight and all release-SHA checkouts"
+
+# No recovery path may use manual Git tags, forceful registry operations, or
+# Release asset replacement. Release creation itself remains the reviewed API.
+if grep -Eq 'git[[:space:]]+(tag|push)[[:space:]]' "$workflow"; then
+  fail "manual Git tag/push is forbidden in release.yml"
+fi
+if grep -Fq -- '--clobber' "$workflow"; then
+  fail "Release asset clobber is forbidden"
+fi
+if grep -Fq -- '--force' "$workflow"; then
+  fail "forceful publication is forbidden"
+fi
+if grep -Eq 'kubectl[[:space:]]+(apply|create|replace|patch)' "$workflow"; then
+  fail "release recovery must not mutate a cluster"
+fi
+
+require_literal "$ci" 'hack/release-recovery_test.sh'
+require_literal "$ci" 'go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9'
+
+echo "Release workflow safety checks passed."

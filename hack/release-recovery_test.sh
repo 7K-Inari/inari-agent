@@ -389,6 +389,7 @@ export TEST_TMP
 export -f source_pr_json release_pr_json six_checks_json valid_tag_json valid_release_json
 
 test_extended_contract_surface() {
+  declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
   declare -F provenance_state >/dev/null || fail "provenance_state is not implemented"
   declare -F reconcile_install_asset >/dev/null || fail "reconcile_install_asset is not implemented"
   declare -F reconcile_chart >/dev/null || fail "reconcile_chart is not implemented"

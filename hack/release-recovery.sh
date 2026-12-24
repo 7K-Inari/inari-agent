@@ -255,14 +255,19 @@ refresh_release_state() {
   rm -f "$tag_file" "$release_file"
 }
 
-validate_remote_release_json() {
-  local tag_json=$1 release_json=$2 notes_file=$3 actual_body expected_body
+validate_tag_json() {
+  local tag_json=$1
   jq -e --arg tag "$EXPECTED_TAG" --arg sha "$EXPECTED_RELEASE_COMMIT" '
     .ref == ("refs/tags/" + $tag) and .object.type == "commit" and .object.sha == $sha
   ' <<<"$tag_json" >/dev/null || {
     fail "v0.7.2 tag is absent, annotated, or points to the wrong commit"
     return 1
   }
+}
+
+validate_remote_release_json() {
+  local tag_json=$1 release_json=$2 notes_file=$3 actual_body expected_body
+  validate_tag_json "$tag_json" || return 1
   jq -e --arg tag "$EXPECTED_TAG" --arg sha "$EXPECTED_RELEASE_COMMIT" '
     .tag_name == $tag and .name == $tag and .target_commitish == $sha and
     .draft == false and .prerelease == false and
@@ -401,6 +406,9 @@ preflight() {
   if [ "$RELEASE_EXISTS" = true ] && [ "$TAG_EXISTS" != true ]; then
     fail "Release exists without its tag; refusing to repair by retagging"
     return 1
+  fi
+  if [ "$TAG_EXISTS" = true ]; then
+    validate_tag_json "$TAG_JSON"
   fi
   if [ "$TAG_EXISTS" = true ] && [ "$RELEASE_EXISTS" = true ]; then
     local notes_file
@@ -837,7 +845,7 @@ verify_manifest_and_chart() {
 
 verify_publication() {
   require_commands gh git jq crane cosign helm go make kustomize
-  local digest run_url
+  local digest run_url release_url
   verify_release_identity
   image_state >/dev/null
   digest=$(crane digest "$EXPECTED_IMAGE:$EXPECTED_TAG")
@@ -852,7 +860,8 @@ verify_publication() {
   verify_slsa "$digest"
   verify_go
   verify_manifest_and_chart
-  run_url="https://github.com/$EXPECTED_REPOSITORY/releases/tag/$EXPECTED_TAG"
+  release_url="https://github.com/$EXPECTED_REPOSITORY/releases/tag/$EXPECTED_TAG"
+  run_url=
   if [ -n "${RUN_ID:-}" ]; then
     run_url="https://github.com/$EXPECTED_REPOSITORY/actions/runs/$RUN_ID"
   fi
@@ -863,13 +872,14 @@ verify_publication() {
     --arg tree "$EXPECTED_RELEASE_TREE" \
     --arg image "$EXPECTED_IMAGE@$digest" \
     --arg chart "$EXPECTED_CHART:$EXPECTED_VERSION" \
+    --arg release "$release_url" \
     --arg run "$run_url" \
-    '{result:"verified",repository:$repository,tag:$tag,commit:$commit,tree:$tree,image:$image,chart:$chart,run:$run}'
+    '{result:"verified",repository:$repository,tag:$tag,commit:$commit,tree:$tree,image:$image,chart:$chart,release:$release,run:$run}'
 }
 
 usage() {
   cat >&2 <<'EOF'
-usage: hack/release-recovery.sh <preflight|finalize-release|image-state|signature-state|sbom-state|provenance-state|reconcile-manifests|verify>
+usage: hack/release-recovery.sh <preflight|assert-checkout|finalize-release|image-state|signature-state|sbom-state|provenance-state|reconcile-manifests|verify>
 Only the fixed, reviewed v0.7.2 recovery target is supported.
 EOF
 }
@@ -877,6 +887,7 @@ EOF
 main() {
   case "${1:-}" in
     preflight) preflight ;;
+    assert-checkout) assert_immutable_checkout ;;
     finalize-release) ensure_release ;;
     image-state) image_state ;;
     signature-state)
