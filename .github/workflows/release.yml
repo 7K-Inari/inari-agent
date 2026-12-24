@@ -92,7 +92,7 @@ jobs:
           test "$RECOVERY_SOURCE_MERGE" = 707a32d8010f9143e19c3d6c8b6a72d63dfe5cc9
           test "$RECOVERY_RELEASE_PR_HEAD" = da731ee0d729ee97bc3b50802507704a0abded59
           test "$CONFIRMATION" = "$RECOVERY_CONFIRMATION"
-          $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh preflight
+          "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" preflight
           {
             echo "publish=true"
             echo "tag_name=$RECOVERY_TAG"
@@ -124,7 +124,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ needs.release.outputs.sha }}"
           if [ "${{ needs.release.outputs.recovery }}" = true ]; then
-            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+            "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" assert-checkout
           fi
 
       - name: Enforce semver version
@@ -176,7 +176,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SHA"
           if [ "${{ needs.release.outputs.recovery }}" = true ]; then
-            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+            "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" assert-checkout
           fi
 
       - name: Validate normal release-please publication
@@ -195,7 +195,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIRMATION: ${{ inputs.confirmation }}
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh finalize-release
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" finalize-release'
 
   image:
     needs: [release, finalize-release]
@@ -225,7 +225,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SHA"
           if [ "${{ needs.release.outputs.recovery }}" = true ]; then
-            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+            "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" assert-checkout
           fi
 
       - if: github.event_name == 'workflow_dispatch'
@@ -240,7 +240,7 @@ jobs:
       - name: Inspect existing recovery image
         id: image-state
         if: github.event_name == 'workflow_dispatch'
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh image-state
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" image-state'
 
       - name: Create clean immutable release build context
         id: release-context
@@ -260,6 +260,7 @@ jobs:
       - name: Image tags
         id: meta
         run: |
+          TAG="${TAG:?release tag is required}"
           TAGS="${IMAGE}:${TAG}"
           # :latest only for stable releases, never pre-releases.
           if [[ "$TAG" != *-* ]]; then
@@ -287,7 +288,7 @@ jobs:
       - name: Validate newly built recovery image
         id: image-after
         if: github.event_name == 'workflow_dispatch' && steps.image-state.outputs.exists == 'false'
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh image-state
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" image-state'
 
       - name: Recheck recovery guards before signing or attesting
         if: github.event_name == 'workflow_dispatch'
@@ -295,7 +296,7 @@ jobs:
           CONFIRMATION: ${{ inputs.confirmation }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh preflight
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" preflight'
 
       - name: Install cosign v3.1.5
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -308,7 +309,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh signature-state "$DIGEST"
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" signature-state "$DIGEST"'
 
       - name: Keyless-sign image digest
         if: github.event_name == 'push' || steps.signature.outputs.exists == 'false'
@@ -321,7 +322,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           DIGEST: ${{ steps.build.outputs.digest || steps.image-state.outputs.digest }}
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh sbom-state "$DIGEST"
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" sbom-state "$DIGEST"'
 
       - name: Generate SBOM
         if: github.event_name == 'push' || steps.sbom.outputs.exists == 'false'
@@ -358,7 +359,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${{ runner.temp }}/cosign-v3.1.5:$PATH"
-          $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh provenance-state "$DIGEST"
+          "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" provenance-state "$DIGEST"
 
   provenance:
     needs: [release, image]
@@ -410,7 +411,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SHA"
           if [ "${{ needs.release.outputs.recovery }}" = true ]; then
-            $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh assert-checkout
+            "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" assert-checkout
           fi
 
       - name: Set up kustomize v5.4.3
@@ -429,7 +430,7 @@ jobs:
           CONFIRMATION: ${{ inputs.confirmation }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RECOVERY_FINALIZED: ${{ needs.finalize-release.result }}
-        run: $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh reconcile-manifests
+        run: '"$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" reconcile-manifests'
 
       - name: Render normal release install manifest
         if: github.event_name == 'push'
@@ -444,8 +445,8 @@ jobs:
           sed -i "s/^version:.*/version: ${TAG#v}/" charts/inari-agent/Chart.yaml
           sed -i "s/^appVersion:.*/appVersion: \"${TAG}\"/" charts/inari-agent/Chart.yaml
           helm package charts/inari-agent -d dist
-          helm registry login ghcr.io -u ${{ github.actor }} -p ${{ secrets.GITHUB_TOKEN }}
-          helm push dist/inari-agent-${TAG#v}.tgz "$CHART_OCI"
+          helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
+          helm push "dist/inari-agent-${TAG#v}.tgz" "$CHART_OCI"
       - name: Attach normal release install manifest
         if: github.event_name == 'push'
         env:
@@ -519,4 +520,4 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${{ runner.temp }}/cosign-v3.1.5:$PATH"
-          $GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh verify
+          "$GITHUB_WORKSPACE/.recovery-tools/hack/release-recovery.sh" verify
