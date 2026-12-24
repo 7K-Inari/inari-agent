@@ -20,6 +20,11 @@ readonly RELEASE_WORKFLOW_IDENTITY="https://github.com/$EXPECTED_REPOSITORY/.git
 readonly SLSA_GENERATOR_PATH=.github/workflows/generator_container_slsa3.yml
 readonly SLSA_GENERATOR_IDENTITY="https://github.com/slsa-framework/slsa-github-generator/$SLSA_GENERATOR_PATH"
 readonly SLSA_GENERATOR_IDENTITY_RE='^https://github[.]com/slsa-framework/slsa-github-generator/[.]github/workflows/generator_container_slsa3[.]yml@'
+# Run 51666414468 generated SLSA at this reviewed recovery workflow commit.
+# Its run metadata must be fetched and validated before this source is accepted;
+# the constant alone is never sufficient provenance evidence.
+readonly EXPECTED_PRIOR_RECOVERY_RUN_ID=51666414468
+readonly EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT=fd0c92b3523e99afb388e9a773924cc7c266a486
 
 fail() {
   echo "release-recovery: $*" >&2
@@ -234,7 +239,7 @@ api_optional() {
     rm -f "$error"
     return 0
   fi
-  if grep -Eq '(^|[^0-9])404([^0-9]|$)|Not Found' "$error"; then
+  if grep -Eq '(^|[^0-9])404([^0-9]|$)' "$error"; then
     : >"$output"
     rm -f "$error"
     return 2
@@ -651,7 +656,56 @@ sbom_state() {
   echo "exists=$exists" >>"${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
-validate_slsa_statements_json() {
+validate_recovery_run_json() {
+  local json=$1 run_id=$2 expected_sha=${3:-}
+  [[ "$run_id" =~ ^[0-9]+$ ]] || {
+    fail "recovery run ID must be numeric"
+    return 1
+  }
+  jq -e --argjson run_id "$run_id" --arg sha "$expected_sha" --arg repo "$EXPECTED_REPOSITORY" '
+    .id == $run_id and
+    .event == "workflow_dispatch" and
+    .path == ".github/workflows/release.yml" and
+    .head_branch == "main" and
+    .repository.full_name == $repo and
+    .head_repository.full_name == $repo and
+    (.head_sha | test("^[0-9a-f]{40}$")) and
+    ($sha == "" or .head_sha == $sha)
+  ' <<<"$json" >/dev/null || {
+    fail "workflow run is not the expected same-repository release.yml main dispatch evidence"
+    return 1
+  }
+}
+
+fetch_recovery_run_json() {
+  local run_id=$1 token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+  [[ "$run_id" =~ ^[0-9]+$ ]] || {
+    fail "recovery run ID must be numeric"
+    return 1
+  }
+  local args=(
+    --fail --silent --show-error
+    --header 'Accept: application/vnd.github+json'
+    --header 'X-GitHub-Api-Version: 2022-11-28'
+  )
+  if [ -n "$token" ]; then
+    args+=(--header "Authorization: Bearer $token")
+  fi
+  curl "${args[@]}" "https://api.github.com/repos/$EXPECTED_REPOSITORY/actions/runs/$run_id"
+}
+
+verify_prior_recovery_run() {
+  require_commands curl jq
+  local run_json
+  run_json=$(fetch_recovery_run_json "$EXPECTED_PRIOR_RECOVERY_RUN_ID") || {
+    fail "could not fetch prior recovery run $EXPECTED_PRIOR_RECOVERY_RUN_ID"
+    return 1
+  }
+  validate_recovery_run_json "$run_json" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+}
+
+slsa_statements_match_workflow() {
   local statements=$1 digest=$2 workflow_sha=$3
   jq -e \
     --arg image "$EXPECTED_IMAGE" \
@@ -666,10 +720,26 @@ validate_slsa_statements_json() {
       (.predicate.invocation.configSource.digest.sha1 == $workflow) and
       (.predicate.invocation.configSource.entryPoint == ".github/workflows/release.yml")
     )
-  ' <<<"$statements" >/dev/null || {
-    fail "SLSA provenance does not bind the image digest and actual recovery workflow commit"
-    return 1
-  }
+  ' <<<"$statements" >/dev/null
+}
+
+validate_slsa_statements_json() {
+  local statements=$1 digest=$2 workflow_sha=$3
+  if slsa_statements_match_workflow "$statements" "$digest" "$workflow_sha"; then
+    return 0
+  fi
+
+  # The fixed incident has one prior SLSA-producing run. Accept its source only
+  # after all statement fields match and the API proves the expected run ID is
+  # a same-repository release.yml workflow_dispatch on main at that exact SHA.
+  if [ "$workflow_sha" != "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT" ] &&
+      slsa_statements_match_workflow "$statements" "$digest" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"; then
+    verify_prior_recovery_run || return 1
+    return 0
+  fi
+
+  fail "SLSA provenance does not bind the image digest and current or verified prior recovery run"
+  return 1
 }
 
 validate_go_download_json() {
@@ -761,15 +831,27 @@ decode_attestation_output() {
 }
 
 slsa_workflow_sha() {
+  if [ -n "${RUN_ID:-}" ]; then
+    require_commands curl jq
+    local run_json
+    run_json=$(fetch_recovery_run_json "$RUN_ID") || {
+      fail "could not fetch current verification run $RUN_ID"
+      return 1
+    }
+    validate_recovery_run_json "$run_json" "$RUN_ID" || return 1
+    jq -r .head_sha <<<"$run_json"
+    return 0
+  fi
   if [ -n "${GITHUB_SHA:-}" ]; then
+    [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+      fail "GITHUB_SHA is not a full lowercase Git SHA"
+      return 1
+    }
     printf '%s\n' "$GITHUB_SHA"
     return 0
   fi
-  [ -n "${RUN_ID:-}" ] || {
-    fail "set RUN_ID to verify the actual recovery workflow source"
-    return 1
-  }
-  gh run view "$RUN_ID" --repo "$EXPECTED_REPOSITORY" --json headSha --jq .headSha
+  fail "set RUN_ID to verify the actual recovery workflow source"
+  return 1
 }
 
 require_slsa_cosign() {
@@ -950,6 +1032,21 @@ prepare_release_artifacts() {
   extract_release_notes "$source/CHANGELOG.md" >"$EXPECTED_NOTES"
 }
 
+install_asset_error_indicates_absence() {
+  local error=$1
+  awk '
+    /^[[:space:]]*$/ { next }
+    {
+      if ($0 ~ /^[[:space:]]*(no assets to download|no assets match|no matching assets)[[:space:]]*$/) found = 1
+      else invalid = 1
+    }
+    END {
+      if (found && !invalid) exit 0
+      exit 1
+    }
+  ' "$error"
+}
+
 reconcile_install_asset() {
   require_commands gh
   local work error
@@ -964,7 +1061,7 @@ reconcile_install_asset() {
     rm -f "$error"
     return 0
   fi
-  if ! grep -Eqi 'no assets match|no matching assets|not found|404' "$error"; then
+  if ! install_asset_error_indicates_absence "$error"; then
     cat "$error" >&2
     fail "could not inspect install.yaml Release asset"
     return 1
@@ -993,6 +1090,23 @@ validate_chart_archive() {
   }
 }
 
+chart_error_indicates_absence() {
+  local error=$1
+  awk '
+    /^[[:space:]]*$/ { next }
+    {
+      exact = $0 ~ /^[[:space:]]*Error: failed to perform "FetchReference" on source: ghcr[.]io\/7k-inari\/charts\/inari-agent:0[.]7[.]2: not found[[:space:]]*$/
+      registry = $0 ~ /^[[:space:]]*Error: .*ghcr[.]io\/7k-inari\/charts\/inari-agent(:0[.]7[.]2)?: .*(MANIFEST_UNKNOWN|NAME_UNKNOWN|manifest unknown|name unknown).*$/
+      if (exact || registry) found = 1
+      else invalid = 1
+    }
+    END {
+      if (found && !invalid) exit 0
+      exit 1
+    }
+  ' "$error"
+}
+
 reconcile_chart() {
   require_commands helm
   local work remote error
@@ -1008,7 +1122,7 @@ reconcile_chart() {
     rm -f "$error"
     return 0
   fi
-  if ! grep -Eqi 'not found|404|manifest[ _]unknown|name[ _]unknown' "$error"; then
+  if ! chart_error_indicates_absence "$error"; then
     cat "$error" >&2
     fail "could not inspect OCI chart state"
     return 1
@@ -1073,7 +1187,7 @@ verify_manifest_and_chart() {
 }
 
 verify_publication() {
-  require_commands gh git jq crane cosign helm go make kustomize
+  require_commands gh git jq crane cosign helm go make kustomize curl
   local digest run_url release_url
   verify_release_identity
   image_state >/dev/null

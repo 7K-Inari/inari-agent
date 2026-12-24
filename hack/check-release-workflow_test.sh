@@ -5,6 +5,7 @@ set -euo pipefail
 
 workflow=".github/workflows/release.yml"
 ci=".github/workflows/ci.yaml"
+recovery="hack/release-recovery.sh"
 
 fail() {
   echo "$*" >&2
@@ -57,6 +58,7 @@ require_literal "$workflow" "steps.image-state.outputs.exists == 'false'"
 require_literal "$workflow" "steps.signature.outputs.exists == 'false'"
 require_literal "$workflow" "steps.sbom.outputs.exists == 'false'"
 require_literal "$workflow" 'needs.image.outputs.provenance_exists'
+require_literal "$workflow" "needs.image.outputs.provenance_exists != 'true'"
 require_literal "$workflow" 'cosign-release: v3.1.5'
 require_literal "$workflow" 'cosign-release: v2.2.3'
 current_cosign_install_count=$(grep -Fc 'cosign-release: v3.1.5' "$workflow")
@@ -99,6 +101,15 @@ if grep -Eq 'kubectl[[:space:]]+(apply|create|replace|patch)' "$workflow"; then
   fail "release recovery must not mutate a cluster"
 fi
 
+require_literal "$recovery" 'EXPECTED_PRIOR_RECOVERY_RUN_ID=51666414468'
+require_literal "$recovery" 'validate_recovery_run_json() {'
+require_literal "$recovery" '.event == "workflow_dispatch"'
+require_literal "$recovery" '.path == ".github/workflows/release.yml"'
+require_literal "$recovery" '.head_branch == "main"'
+require_literal "$recovery" 'verify_prior_recovery_run || return 1'
+require_literal "$recovery" 'install_asset_error_indicates_absence'
+require_literal "$recovery" 'chart_error_indicates_absence'
+
 require_literal "$ci" 'hack/release-recovery_test.sh'
 require_literal "$ci" 'go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9'
 
@@ -115,6 +126,8 @@ require_literal "$runbook" 'go mod download -json'
 require_literal "$runbook" 'Preserve #106 for the next release'
 require_literal "$runbook" 'Deterministic correction after partial publication'
 require_literal "$runbook" '51647384729'
+require_literal "$runbook" '51666414468'
+require_literal "$runbook" 'no assets to download'
 require_literal "$runbook" 'gh pr view 106'
 require_literal "$runbook" 'The user—not the agent—must merge'
 if grep -Eq 'gh[[:space:]]+pr[[:space:]]+close[[:space:]]+106' "$runbook"; then

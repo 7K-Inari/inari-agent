@@ -104,6 +104,23 @@ valid_release_json() {
   }'
 }
 
+qualifying_recovery_run_json() {
+  jq -n \
+    --argjson run_id "$EXPECTED_PRIOR_RECOVERY_RUN_ID" \
+    --arg sha "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT" \
+    --arg repo "$EXPECTED_REPOSITORY" '{
+      id:$run_id,
+      event:"workflow_dispatch",
+      path:".github/workflows/release.yml",
+      head_branch:"main",
+      head_sha:$sha,
+      status:"completed",
+      conclusion:"failure",
+      repository:{full_name:$repo},
+      head_repository:{full_name:$repo}
+    }'
+}
+
 sbom_statement_json() {
   local digest=$1
   jq -n --arg image "$EXPECTED_IMAGE" --arg digest "${digest#sha256:}" '{
@@ -336,6 +353,63 @@ test_pr_evidence() {
     "$(jq '.check_runs += [.check_runs[] | select(.name == "build")]' <<<"$historical_checks")"
 }
 
+test_recovery_run_evidence() {
+  local valid
+  valid=$(qualifying_recovery_run_json)
+  validate_recovery_run_json "$valid" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+
+  expect_failure "unknown run ID" validate_recovery_run_json \
+    "$(jq '.id = 0' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "unknown run head" validate_recovery_run_json \
+    "$(jq '.head_sha = "0000000000000000000000000000000000000000"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "push run is not recovery provenance" validate_recovery_run_json \
+    "$(jq '.event = "push"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "non-main run is not recovery provenance" validate_recovery_run_json \
+    "$(jq '.head_branch = "feature/recovery"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "non-release workflow is not recovery provenance" validate_recovery_run_json \
+    "$(jq '.path = ".github/workflows/ci.yaml"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "other repository run is not recovery provenance" validate_recovery_run_json \
+    "$(jq '.repository.full_name = "other/repository"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "other head repository run is not recovery provenance" validate_recovery_run_json \
+    "$(jq '.head_repository.full_name = "other/repository"' <<<"$valid")" \
+    "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+  expect_failure "malformed run JSON" validate_recovery_run_json \
+    'not-json' "$EXPECTED_PRIOR_RECOVERY_RUN_ID" "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT"
+
+  # Local verification resolves RUN_ID through the same strict run evidence;
+  # it never trusts an arbitrary supplied SHA or non-main/non-release run.
+  (
+    GITHUB_SHA=1111111111111111111111111111111111111111
+    RUN_ID=999
+    curl() {
+      qualifying_recovery_run_json | jq --arg sha 2222222222222222222222222222222222222222 \
+        '.id = 999 | .head_sha = $sha'
+    }
+    assert_eq 2222222222222222222222222222222222222222 "$(slsa_workflow_sha)" "local RUN_ID workflow SHA"
+  )
+  expect_failure "local RUN_ID rejects push evidence" bash -c "
+    source '$HELPER'
+    GITHUB_SHA=
+    RUN_ID=999
+    curl() { qualifying_recovery_run_json | jq '.id = 999 | .event = \"push\"'; }
+    slsa_workflow_sha
+  "
+  expect_failure "local RUN_ID API failure" bash -c "
+    source '$HELPER'
+    GITHUB_SHA=
+    RUN_ID=999
+    curl() { echo 'API unavailable' >&2; return 1; }
+    slsa_workflow_sha
+  "
+}
+
 test_notes_and_release_validation() {
   write_changelog
   grep -Fq '## [0.7.2]' "$TEST_TMP/notes.md" || fail "notes heading missing"
@@ -527,6 +601,12 @@ test_slsa_validation() {
     "$digest" "$workflow"
   expect_failure "SLSA wrong subject" validate_slsa_statements_json "$statement" \
     sha256:1111111111111111111111111111111111111111111111111111111111111111 "$workflow"
+  expect_failure "SLSA wrong generator" validate_slsa_statements_json \
+    "$(jq '.[0].predicate.builder.id = "https://example.invalid/untrusted-builder"' <<<"$statement")" \
+    "$digest" "$workflow"
+  expect_failure "SLSA wrong repository" validate_slsa_statements_json \
+    "$(jq '.[0].predicate.invocation.configSource.uri = "git+https://github.com/other/repository@refs/heads/main"' <<<"$statement")" \
+    "$digest" "$workflow"
 
   local error_file="$TEST_TMP/attestation-absence-error"
   wrong_issuer_attestation_error >"$error_file"
@@ -606,7 +686,7 @@ test_immutable_checkout() {
 
 export TEST_TMP
 export -f source_pr_json release_pr_json six_checks_json original_release_check_runs_json valid_tag_json valid_release_json
-export -f sbom_statement_json attestation_output_json wrong_issuer_attestation_error wrong_identity_attestation_error
+export -f sbom_statement_json attestation_output_json wrong_issuer_attestation_error wrong_identity_attestation_error qualifying_recovery_run_json
 
 test_extended_contract_surface() {
   declare -F validate_tag_json >/dev/null || fail "validate_tag_json is not implemented"
@@ -843,6 +923,53 @@ test_preflight_conflict_guards() {
   "
 }
 
+assert_api_optional_failure_status() (
+  local expected=$1 message=$2
+  local output="$TEST_TMP/api-optional.out" status
+  gh() { printf '%s\n' "$message" >&2; return 1; }
+  if api_optional repos/7K-Inari/inari-agent/example "$output" 2>/dev/null; then
+    status=0
+  else
+    status=$?
+  fi
+  assert_eq "$expected" "$status" "api_optional status for [$message]"
+)
+
+test_missing_object_error_classification() {
+  assert_api_optional_failure_status 2 'gh: Not Found (HTTP 404)'
+  assert_api_optional_failure_status 1 'Not Found'
+  assert_api_optional_failure_status 1 'gh: HTTP 401: Requires authentication'
+  assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 403)'
+  assert_api_optional_failure_status 1 'gh: HTTP 500: internal failure'
+
+  local error="$TEST_TMP/missing-object-error"
+  printf 'no assets to download\n' >"$error"
+  install_asset_error_indicates_absence "$error" || fail "real zero-asset gh response was rejected"
+  printf 'no assets match\n' >"$error"
+  install_asset_error_indicates_absence "$error" || fail "targeted gh asset absence was rejected"
+  printf 'no matching assets\n' >"$error"
+  install_asset_error_indicates_absence "$error" || fail "matching-asset gh absence was rejected"
+  printf 'Not Found\n' >"$error"
+  expect_failure "generic install Not Found is not asset absence" install_asset_error_indicates_absence "$error"
+  printf 'HTTP 404\n' >"$error"
+  expect_failure "install HTTP 404 is not an asset pattern miss" install_asset_error_indicates_absence "$error"
+  printf 'no assets to download\nHTTP 403: forbidden\n' >"$error"
+  expect_failure "mixed install absence/auth error fails closed" install_asset_error_indicates_absence "$error"
+
+  printf 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found\n' >"$error"
+  chart_error_indicates_absence "$error" || fail "real Helm v4 chart absence was rejected"
+  printf 'Error: ghcr.io/7k-inari/charts/inari-agent:0.7.2: MANIFEST_UNKNOWN: manifest unknown\n' >"$error"
+  chart_error_indicates_absence "$error" || fail "registry chart manifest absence was rejected"
+  printf 'not found\n' >"$error"
+  expect_failure "generic chart not-found is not absence" chart_error_indicates_absence "$error"
+  printf 'Error: failed to perform "FetchReference" on source: ghcr.io/other/charts/inari-agent:0.7.2: not found\n' >"$error"
+  expect_failure "other chart not-found is not release absence" chart_error_indicates_absence "$error"
+  printf 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: unauthorized\n' >"$error"
+  expect_failure "chart auth error is not absence" chart_error_indicates_absence "$error"
+  printf 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found\nHTTP 403: forbidden\n' >"$error"
+  expect_failure "mixed chart absence/auth error fails closed" chart_error_indicates_absence "$error"
+}
+
 test_signature_and_sbom_state() {
   local output="$TEST_TMP/signature-output"
   local digest=sha256:849477b8c34a5c437b0a0d2dd61a64a407e86463e4bde3f3720c34763445af1c
@@ -988,12 +1115,14 @@ test_signature_and_sbom_state() {
   test_partial_publication_resume
 }
 
-# Compose the exact signed/no-SBOM partial state through two complete resume
-# passes. Mock binaries are invoked indirectly by the real state helpers.
+# Compose the current real state: signed image with valid SBOM/SLSA but no
+# install.yaml or chart. Two complete resume passes must reuse every signed
+# artifact and mutate only the missing asset/chart once.
 # shellcheck disable=SC2317
 test_partial_publication_resume() (
   local digest=sha256:849477b8c34a5c437b0a0d2dd61a64a407e86463e4bde3f3720c34763445af1c
-  local workflow=1111111111111111111111111111111111111111
+  local workflow=$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT
+  local corrected_workflow=2222222222222222222222222222222222222222
   local state="$TEST_TMP/signed-image-partial-resume"
   local expected_index expected_config sbom_statement sbom_output slsa_statement slsa_payload
   mkdir -p "$state"
@@ -1024,8 +1153,11 @@ test_partial_publication_resume() (
   make_chart_archive "$state/chart-source" "$state/chart.tgz" 'version: 0.7.2'
   EXPECTED_INSTALL="$state/install.yaml"
   EXPECTED_CHART_TGZ="$state/chart.tgz"
-  GITHUB_SHA="$workflow"
+  GITHUB_SHA="$corrected_workflow"
   SLSA_COSIGN=legacy_cosign
+  : >"$state/sbom.valid"
+  : >"$state/slsa.valid"
+  : >"$state/mutations.log"
 
   crane() {
     case "$1" in
@@ -1064,6 +1196,8 @@ test_partial_publication_resume() (
     return 1
   }
 
+  curl() { qualifying_recovery_run_json; }
+
   legacy_cosign() {
     if [ -f "$state/slsa.valid" ]; then
       jq -n --arg payload "$slsa_payload" '{payload:$payload}'
@@ -1076,7 +1210,7 @@ test_partial_publication_resume() (
   gh() {
     if [ "$1 $2" = 'release download' ]; then
       if [ ! -f "$state/install.published" ]; then
-        echo 'no assets match' >&2
+        echo 'no assets to download' >&2
         return 1
       fi
       local dir
@@ -1099,7 +1233,7 @@ test_partial_publication_resume() (
     case "$1" in
       pull)
         if [ ! -f "$state/chart.published" ]; then
-          echo 'not found' >&2
+          echo 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found' >&2
           return 1
         fi
         local dir
@@ -1159,9 +1293,9 @@ test_partial_publication_resume() (
   run_image_resume_stage
   run_image_resume_stage
 
-  assert_eq 1 "$(grep -c '^sbom-generate$' "$state/mutations.log")" "composed SBOM generation count"
-  assert_eq 1 "$(grep -c '^sbom-attest$' "$state/mutations.log")" "composed SBOM attestation count"
-  assert_eq 1 "$(grep -c '^slsa-generate$' "$state/mutations.log")" "composed SLSA generation count"
+  assert_eq 0 "$(grep -c '^sbom-generate$' "$state/mutations.log" || true)" "composed SBOM generation count"
+  assert_eq 0 "$(grep -c '^sbom-attest$' "$state/mutations.log" || true)" "composed SBOM attestation count"
+  assert_eq 0 "$(grep -c '^slsa-generate$' "$state/mutations.log" || true)" "composed SLSA generation count"
   if grep -Eq '^(image-build-push|image-sign)$' "$state/mutations.log"; then
     fail "composed resume rebuilt/repushed or re-signed the existing image"
   fi
@@ -1172,10 +1306,10 @@ test_partial_publication_resume() (
   reconcile_chart
   assert_eq 1 "$(grep -c '^install-upload$' "$state/mutations.log")" "composed install upload count"
   assert_eq 1 "$(grep -c '^chart-push$' "$state/mutations.log")" "composed chart push count"
-  assert_eq 1 "$(grep -c '^sbom-attest$' "$state/mutations.log")" "composed rerun added no SBOM duplicate"
-  assert_eq 1 "$(grep -c '^slsa-generate$' "$state/mutations.log")" "composed rerun added no SLSA duplicate"
+  assert_eq 0 "$(grep -c '^sbom-attest$' "$state/mutations.log" || true)" "composed rerun added an SBOM duplicate"
+  assert_eq 0 "$(grep -c '^slsa-generate$' "$state/mutations.log" || true)" "composed rerun added an SLSA duplicate"
 
-  run_final_verifier_mock legacy "$slsa_payload" "$digest" "$workflow" "$state/final.json"
+  run_final_verifier_mock legacy "$slsa_payload" "$digest" "$corrected_workflow" "$state/final.json" 999
   grep -Fq '"result": "verified"' "$state/final.json" || fail "composed partial resume failed final verification"
 )
 
@@ -1183,6 +1317,7 @@ test_partial_publication_resume() (
 # shellcheck disable=SC2317
 run_final_verifier_mock() (
   local mock_storage=$1 mock_payload=$2 mock_digest=$3 mock_workflow=$4 mock_output=$5
+  local mock_run_id=${6:-}
   legacy_cosign() {
     if [ "$mock_storage" = legacy ]; then
       jq -n --arg payload "$mock_payload" '{payload:$payload}'
@@ -1211,6 +1346,18 @@ run_final_verifier_mock() (
     fi
     return 1
   }
+  curl() {
+    local url=${!#}
+    if [[ "$url" == *"/actions/runs/$EXPECTED_PRIOR_RECOVERY_RUN_ID" ]]; then
+      qualifying_recovery_run_json
+    elif [ -n "$mock_run_id" ] && [[ "$url" == *"/actions/runs/$mock_run_id" ]]; then
+      qualifying_recovery_run_json | jq --argjson run_id "$mock_run_id" --arg sha "$mock_workflow" \
+        '.id = $run_id | .head_sha = $sha'
+    else
+      echo "unexpected run API URL: $url" >&2
+      return 1
+    fi
+  }
   crane() { printf '%s\n' "$mock_digest"; }
   helm() { :; }
   go() { :; }
@@ -1222,6 +1369,11 @@ run_final_verifier_mock() (
   verify_manifest_and_chart() { :; }
   SLSA_COSIGN=legacy_cosign
   GITHUB_SHA="$mock_workflow"
+  RUN_ID=
+  if [ -n "$mock_run_id" ]; then
+    GITHUB_SHA=
+    RUN_ID="$mock_run_id"
+  fi
   GITHUB_OUTPUT="$mock_output.state"
   verify_publication >"$mock_output"
 )
@@ -1258,6 +1410,44 @@ test_provenance_state() {
   )
   assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "valid legacy provenance state"
   [ ! -e "$state" ] || fail "legacy provenance unexpectedly used v3 SLSA discovery"
+
+  # Run 51666414468 generated provenance at the reviewed fd0c92b workflow
+  # commit. A later helper-only correction has a new GITHUB_SHA but must reuse
+  # that exact prior statement without invoking v3 or generating another one.
+  local prior_payload
+  prior_payload=$(jq --arg prior "$EXPECTED_PRIOR_RECOVERY_WORKFLOW_COMMIT" \
+    '.predicate.invocation.configSource.digest.sha1 = $prior' <<<"$statement" | base64 -w0)
+  output="$TEST_TMP/provenance-reviewed-prior-output"
+  state="$TEST_TMP/provenance-reviewed-prior-v3.log"
+  (
+    legacy_cosign() { jq -n --arg payload "$prior_payload" '{payload:$payload}'; }
+    cosign() { echo unexpected >>"$state"; return 1; }
+    curl() { qualifying_recovery_run_json; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA=2222222222222222222222222222222222222222
+    provenance_state "$digest"
+  )
+  assert_eq true "$(grep '^exists=' "$output" | cut -d= -f2)" "reviewed prior recovery provenance state"
+  [ ! -e "$state" ] || fail "reviewed prior provenance unexpectedly used v3 SLSA discovery"
+
+  # A valid signed prior statement is still not reusable when its qualifying
+  # run metadata cannot be fetched. No exists decision or v3 fallback is allowed.
+  output="$TEST_TMP/provenance-prior-api-error-output"
+  state="$TEST_TMP/provenance-prior-api-error-v3.log"
+  if (
+    legacy_cosign() { jq -n --arg payload "$prior_payload" '{payload:$payload}'; }
+    cosign() { echo unexpected >>"$state"; return 1; }
+    curl() { echo 'API unavailable' >&2; return 1; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$output"
+    GITHUB_SHA=2222222222222222222222222222222222222222
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-prior-api-error.log" 2>&1; then
+    fail "prior provenance was accepted despite run API failure"
+  fi
+  [ ! -e "$output" ] || fail "prior run API failure produced a provenance mutation decision"
+  [ ! -e "$state" ] || fail "prior run API failure unexpectedly used v3 SLSA discovery"
 
   # Missing storage resumes through exactly one generator; subsequent legacy
   # states and a complete rerun require no further generator invocation.
@@ -1314,6 +1504,23 @@ test_provenance_state() {
   ) >"$TEST_TMP/provenance-wrong-subject.log" 2>&1; then
     fail "wrong-subject legacy provenance was accepted"
   fi
+
+  local arbitrary_payload
+  arbitrary_payload=$(jq '.predicate.invocation.configSource.digest.sha1 = "3333333333333333333333333333333333333333"' <<<"$statement" | base64 -w0)
+  state="$TEST_TMP/provenance-arbitrary-source-api.log"
+  if (
+    legacy_cosign() { jq -n --arg payload "$arbitrary_payload" '{payload:$payload}'; }
+    cosign() { return 1; }
+    curl() { echo unexpected >>"$state"; qualifying_recovery_run_json; }
+    SLSA_COSIGN=legacy_cosign
+    GITHUB_OUTPUT="$TEST_TMP/provenance-arbitrary-source-output"
+    GITHUB_SHA=2222222222222222222222222222222222222222
+    provenance_state "$digest"
+  ) >"$TEST_TMP/provenance-arbitrary-source.log" 2>&1; then
+    fail "arbitrary configSource provenance was accepted"
+  fi
+  [ ! -e "$state" ] || fail "arbitrary configSource unexpectedly consulted prior-run API"
+
   if (
     legacy_cosign() {
       if [[ "$*" == *"--certificate-identity-regexp .*"* ]]; then
@@ -1489,7 +1696,7 @@ test_install_asset_reconciliation() {
     EXPECTED_INSTALL="$state/install.yaml"
     gh() {
       if [ "$1 $2" = 'release download' ]; then
-        echo 'no assets match' >&2
+        echo 'no assets to download' >&2
         return 1
       fi
       if [ "$1 $2" = 'release upload' ]; then
@@ -1524,6 +1731,24 @@ test_install_asset_reconciliation() {
     reconcile_install_asset
   "
   [ ! -e "$state/mutations.log" ] || fail "conflicting install asset was overwritten"
+
+  state="$TEST_TMP/install-auth-error"
+  mkdir -p "$state"
+  echo expected >"$state/install.yaml"
+  expect_failure "install inspection auth error is not absence" bash -c "
+    source '$HELPER'
+    EXPECTED_INSTALL='$state/install.yaml'
+    gh() {
+      if [ \"\$1 \$2\" = 'release download' ]; then
+        echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+        return 1
+      fi
+      echo mutation >>'$state/mutations.log'
+      return 1
+    }
+    reconcile_install_asset
+  "
+  [ ! -e "$state/mutations.log" ] || fail "install auth failure allowed a mutation"
 }
 
 test_chart_reconciliation() {
@@ -1556,7 +1781,7 @@ test_chart_reconciliation() {
     EXPECTED_CHART_TGZ="$state/chart.tgz"
     helm() {
       case "$1" in
-        pull) echo 'not found' >&2; return 1 ;;
+        pull) echo 'Error: failed to perform "FetchReference" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: not found' >&2; return 1 ;;
         registry) return 0 ;;
         push) printf '%s\n' "$*" >>"$state/mutations.log"; return 0 ;;
         lint) return 0 ;;
@@ -1594,6 +1819,23 @@ test_chart_reconciliation() {
     reconcile_chart
   "
   [ ! -e "$state/mutations.log" ] || fail "conflicting chart was repushed"
+
+  state="$TEST_TMP/chart-auth-error"
+  mkdir -p "$state"
+  make_chart_archive "$state/expected" "$state/chart.tgz" 'version: 0.7.2'
+  expect_failure "chart inspection auth error is not absence" bash -c "
+    source '$HELPER'
+    EXPECTED_CHART_TGZ='$state/chart.tgz'
+    helm() {
+      case \"\$1\" in
+        pull) echo 'Error: failed to perform \"FetchReference\" on source: ghcr.io/7k-inari/charts/inari-agent:0.7.2: unauthorized' >&2; return 1 ;;
+        push) echo push >>'$state/mutations.log'; return 1 ;;
+        *) return 0 ;;
+      esac
+    }
+    reconcile_chart
+  "
+  [ ! -e "$state/mutations.log" ] || fail "chart auth failure allowed a mutation"
 }
 
 test_normal_push_outputs() {
@@ -1645,6 +1887,7 @@ TESTS=(
   test_normal_push_outputs
   test_authorization
   test_pr_evidence
+  test_recovery_run_evidence
   test_notes_and_release_validation
   test_release_state_machine
   test_image_validation
@@ -1652,6 +1895,7 @@ TESTS=(
   test_go_verification
   test_immutable_checkout
   test_preflight_conflict_guards
+  test_missing_object_error_classification
   test_signature_and_sbom_state
   test_provenance_state
   test_go_independent_downloads
