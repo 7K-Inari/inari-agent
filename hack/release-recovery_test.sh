@@ -955,6 +955,8 @@ test_missing_object_error_classification() {
   assert_api_optional_failure_status 2 'gh: Package not found. (HTTP 404)'
   assert_api_optional_failure_status 1 'Not Found'
   assert_api_optional_failure_status 1 'authentication failed while resolving HTTP 404'
+  assert_api_optional_failure_status 1 'gh: authentication failed (HTTP 404)'
+  assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 404)'
   assert_api_optional_failure_status 1 $'gh: Not Found (HTTP 404)\ngh: Resource not accessible by integration (HTTP 403)'
   assert_api_optional_failure_status 1 'gh: HTTP 401: Requires authentication'
   assert_api_optional_failure_status 1 'gh: Resource not accessible by integration (HTTP 403)'

@@ -237,7 +237,7 @@ api_error_indicates_absence() {
   awk '
     /^[[:space:]]*$/ { next }
     {
-      if ($0 ~ /^[[:space:]]*gh: .+ \(HTTP 404\)[[:space:]]*$/) found = 1
+      if ($0 ~ /^[[:space:]]*gh: (Not Found|Package not found[.]) \(HTTP 404\)[[:space:]]*$/) found = 1
       else invalid = 1
     }
     END {
