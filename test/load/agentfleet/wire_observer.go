@@ -18,6 +18,18 @@ type wireEventSink interface {
 	observeWireError(error)
 }
 
+type measurementWireSink struct {
+	measurement *Measurement
+	agent       string
+}
+
+func (s *measurementWireSink) observeWireEvent(ev *agentv1.Event) {
+	s.measurement.observeWireEvent(s.agent, ev)
+}
+func (s *measurementWireSink) observeWireError(err error) {
+	s.measurement.observeWireError(s.agent, err)
+}
+
 type wireObservingHTTPClient struct {
 	delegate connecthttp.HTTPClient
 	sink     wireEventSink

@@ -70,6 +70,10 @@ type MeasurementStatus struct {
 	RunID                   string               `json:"runId"`
 	GenerationID            string               `json:"generationId"`
 	ProcessID               string               `json:"processId"`
+	DatasetSHA256           string               `json:"datasetSha256"`
+	ShapeSHA256             string               `json:"shapeSha256"`
+	ShardIndex              int                  `json:"shardIndex"`
+	ShardCount              int                  `json:"shardCount"`
 	State                   MeasurementState     `json:"state"`
 	EvidenceStatus          MeasurementState     `json:"evidenceStatus"`
 	Finality                bool                 `json:"finality"`
@@ -180,6 +184,33 @@ func newMeasurement(identity measurementIdentity, snapshotter func() []AgentSumm
 
 func (m *Measurement) ProductionClosed() <-chan struct{} { return m.productionClosed }
 
+func (m *Measurement) beginReconnect() (*measurementOperation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state != MeasurementIdle {
+		return nil, fmt.Errorf("agentfleet: reconnect is closed for an armed measurement generation")
+	}
+	op := m.newOperationLocked("fleet", "reconnect", nil)
+	op.invocationDone = false
+	return op, nil
+}
+
+func (m *Measurement) fleetStopping() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.startTimer != nil {
+		m.startTimer.Stop()
+		m.startTimer = nil
+	}
+	if m.state == MeasurementIdle || m.state == MeasurementFinal || m.state == MeasurementIncomplete {
+		return
+	}
+	m.invalidateLocked("FLEET_STOPPED_BEFORE_FINAL")
+	m.state = MeasurementIncomplete
+	m.productionOnce.Do(func() { close(m.productionClosed) })
+	m.closeStopDoneLocked()
+}
+
 func (m *Measurement) Arm(req MeasurementArmRequest) (MeasurementStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -191,6 +222,11 @@ func (m *Measurement) Arm(req MeasurementArmRequest) (MeasurementStatus, error) 
 	}
 	if err := m.validateArmLocked(req); err != nil {
 		return m.statusLocked(), err
+	}
+	for _, op := range m.operations {
+		if op.kind == "reconnect" {
+			return m.statusLocked(), newMeasurementError(http.StatusConflict, "agentfleet: reconnect is in progress")
+		}
 	}
 	m.arm = req
 	m.state = MeasurementArmed
@@ -342,6 +378,7 @@ func (m *Measurement) statusLocked() MeasurementStatus {
 	}
 	status := MeasurementStatus{
 		SchemaVersion: MeasurementSchemaVersion, RunID: m.identity.RunID, GenerationID: m.arm.GenerationID, ProcessID: m.processID,
+		DatasetSHA256: m.identity.DatasetSHA256, ShapeSHA256: m.identity.ShapeSHA256, ShardIndex: m.identity.ShardIndex, ShardCount: m.identity.ShardCount,
 		State: m.state, EvidenceStatus: evidence, Finality: m.state == MeasurementFinal && m.c1 != nil && len(m.invalid) == 0,
 		RequestedG0: m.arm.RequestedG0, RequestedG1: m.arm.RequestedG1, QuiescenceTimeoutMillis: m.arm.QuiescenceTimeoutMillis,
 		TimedOut: m.timedOut, C0: cloneMeasurementSnapshot(m.c0), C1: cloneMeasurementSnapshot(m.c1),

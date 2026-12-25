@@ -18,6 +18,12 @@ type measurementCommandHandler struct {
 	effects     func() (int, int, int)
 }
 
+func (h *measurementCommandHandler) SetConnected(connected bool) {
+	if gate, ok := h.delegate.(interface{ SetConnected(bool) }); ok {
+		gate.SetConnected(connected)
+	}
+}
+
 func (h *measurementCommandHandler) HandleEvent(ctx context.Context, ev *agentv1.Event) (*agentv1.CommandAck, error) {
 	baseline := [3]int{}
 	if h.effects != nil {

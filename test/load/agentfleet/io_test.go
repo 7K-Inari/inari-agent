@@ -1,6 +1,8 @@
 package agentfleet
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -19,6 +21,17 @@ func TestLoadFixturesStrictlyWithoutSecretDataset(t *testing.T) {
 	loaded, err := LoadDataset(datasetPath, true)
 	if err != nil || len(loaded.Agents) != LiveAgentCount {
 		t.Fatalf("LoadDataset agents=%d err=%v", len(loaded.Agents), err)
+	}
+	digest := sha256.Sum256(raw)
+	if loaded.rawSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("raw dataset SHA-256 = %q, want %x", loaded.rawSHA256, digest)
+	}
+	shard, err := SelectShard(loaded, identitiesFor(loaded), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shard.RunID != loaded.RunID || shard.DatasetSHA256 != loaded.rawSHA256 || shard.ShapeSHA256 != loaded.ShapeSHA256 {
+		t.Fatalf("shard provenance = %+v", shard)
 	}
 
 	secretPath := filepath.Join(dir, "identities.json")

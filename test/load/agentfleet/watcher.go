@@ -17,9 +17,10 @@ import (
 // capability.Aggregator. It keeps running after the initial snapshot so the
 // reconciler lifecycle remains alive.
 type SyntheticWatcher struct {
-	source capability.Source
-	items  []*agentv1.Capability
-	period time.Duration
+	source           capability.Source
+	items            []*agentv1.Capability
+	period           time.Duration
+	productionClosed <-chan struct{}
 }
 
 func rawStruct(raw json.RawMessage) (*structpb.Struct, error) {
@@ -129,11 +130,25 @@ func (w *SyntheticWatcher) Start(ctx context.Context) (<-chan *agentv1.Capabilit
 	out := make(chan *agentv1.Capability)
 	go func() {
 		defer close(out)
+		waitForRunCancellation := func() {
+			<-ctx.Done()
+		}
 		send := func(item *agentv1.Capability) bool {
+			if w.productionClosed != nil {
+				select {
+				case <-w.productionClosed:
+					waitForRunCancellation()
+					return false
+				default:
+				}
+			}
 			select {
 			case out <- proto.Clone(item).(*agentv1.Capability):
 				return true
 			case <-ctx.Done():
+				return false
+			case <-w.productionClosed:
+				waitForRunCancellation()
 				return false
 			}
 		}
@@ -151,6 +166,9 @@ func (w *SyntheticWatcher) Start(ctx context.Context) (<-chan *agentv1.Capabilit
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-w.productionClosed:
+				waitForRunCancellation()
 				return
 			case <-ticker.C:
 				for _, item := range w.items {

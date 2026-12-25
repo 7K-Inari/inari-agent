@@ -256,4 +256,26 @@ func TestMeasurementArmAndStopOwnershipAreIdempotent(t *testing.T) {
 	if err != nil || !firstStop.ActualG1.Equal(*secondStop.ActualG1) || firstStop.C1.SHA256 != secondStop.C1.SHA256 {
 		t.Fatalf("Stop replay moved finality: first=%+v second=%+v err=%v", firstStop, secondStop, err)
 	}
+	if secondStop.DatasetSHA256 != arm.DatasetSHA256 || secondStop.ShapeSHA256 != arm.ShapeSHA256 || secondStop.ShardIndex != arm.ShardIndex || secondStop.ShardCount != arm.ShardCount {
+		t.Fatalf("measurement provenance missing: %+v", secondStop)
+	}
+}
+
+func TestUnattributableWireFrameInvalidatesFinality(t *testing.T) {
+	summary := AgentSummary{ClusterID: "cluster-1", Messages: map[string]int64{}, Bytes: map[string]int64{}}
+	m, clock := newCoreTestMeasurement(&summary)
+	arm := testArmRequest(clock.Now())
+	if _, err := m.Arm(arm); err != nil {
+		t.Fatal(err)
+	}
+	clock.Fire(t, 0)
+	clock.Advance(time.Second)
+	if _, err := m.closeProduction(MeasurementStopRequest{SchemaVersion: MeasurementSchemaVersion, RunID: arm.RunID, GenerationID: arm.GenerationID}); err != nil {
+		t.Fatal(err)
+	}
+	m.observeWireEvent("cluster-1", &agentv1.Event{EventId: "unknown", Type: "status", Sequence: 99})
+	status := m.Status()
+	if status.Finality || !slices.Contains(status.InvalidReasons, "UNATTRIBUTABLE_WIRE_FRAME") {
+		t.Fatalf("unknown wire frame status = %+v", status)
+	}
 }
