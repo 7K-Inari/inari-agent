@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,6 +57,42 @@ func TestFleetTerminalRunErrorFailsReadiness(t *testing.T) {
 			t.Fatalf("terminal Run error left readiness at %d", response.Code)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestFleetSharesOneRunOwnedMeasurement(t *testing.T) {
+	identity := testMeasurementIdentity()
+	shard := &Shard{
+		Index: identity.ShardIndex, Count: identity.ShardCount, RunID: identity.RunID, DatasetSHA256: identity.DatasetSHA256, ShapeSHA256: identity.ShapeSHA256,
+		Agents: []RuntimeSpec{
+			{Agent: AgentSpec{ClusterID: "cluster-1", TenantID: "org:e2e"}, Identity: Identity{ClusterID: "cluster-1", TenantID: "org:e2e", ClientSecret: "one"}},
+			{Agent: AgentSpec{ClusterID: "cluster-2", TenantID: "org:e2e"}, Identity: Identity{ClusterID: "cluster-2", TenantID: "org:e2e", ClientSecret: "two"}},
+		},
+	}
+	var measurements []*Measurement
+	fleet, err := newFleetWithFactory(shard, RuntimeOptions{}, func(spec RuntimeSpec, opts RuntimeOptions) (fleetAgent, error) {
+		measurements = append(measurements, opts.Measurement)
+		return &fakeFleetAgent{runCh: make(chan struct{}, 1), summary: AgentSummary{ClusterID: spec.Agent.ClusterID, Messages: map[string]int64{}, Bytes: map[string]int64{}}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(measurements) != 2 || measurements[0] == nil || measurements[0] != measurements[1] || measurements[0] != fleet.measurement {
+		t.Fatalf("agent measurements = %p, %p; fleet = %p", measurements[0], measurements[1], fleet.measurement)
+	}
+	clock := &measurementTestClock{now: time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)}
+	fleet.measurement.now = clock.Now
+	fleet.measurement.afterFunc = clock.AfterFunc
+	arm := testArmRequest(clock.Now())
+	if status, err := fleet.ArmMeasurement(arm); err != nil || status.State != MeasurementArmed {
+		t.Fatalf("ArmMeasurement = %+v, %v", status, err)
+	}
+	if err := fleet.Reconnect([]string{"cluster-1"}); err == nil || !strings.Contains(err.Error(), "measurement") {
+		t.Fatalf("armed reconnect error = %v", err)
+	}
+	fleet.Stop()
+	if status := fleet.MeasurementStatus(); status.State != MeasurementIncomplete || !slices.Contains(status.InvalidReasons, "FLEET_STOPPED_BEFORE_FINAL") {
+		t.Fatalf("fleet stop during Arm = %+v", status)
 	}
 }
 

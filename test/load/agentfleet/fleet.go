@@ -18,13 +18,14 @@ type agentFactory func(RuntimeSpec, RuntimeOptions) (fleetAgent, error)
 
 // Fleet supervises one disjoint shard.
 type Fleet struct {
-	mu        sync.Mutex
-	agents    map[string]fleetAgent
-	runErrors map[string]string
-	secrets   []string
-	ctx       context.Context
-	cancel    context.CancelFunc
-	started   bool
+	mu          sync.Mutex
+	agents      map[string]fleetAgent
+	runErrors   map[string]string
+	secrets     []string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	started     bool
+	measurement *Measurement
 }
 
 func NewFleet(shard *Shard, opts RuntimeOptions) (*Fleet, error) {
@@ -38,6 +39,11 @@ func newFleetWithFactory(shard *Shard, opts RuntimeOptions, factory agentFactory
 		return nil, errors.New("agentfleet: empty shard")
 	}
 	fleet := &Fleet{agents: map[string]fleetAgent{}, runErrors: map[string]string{}}
+	fleet.measurement = newMeasurement(measurementIdentity{
+		RunID: shard.RunID, DatasetSHA256: shard.DatasetSHA256, ShapeSHA256: shard.ShapeSHA256, ShardIndex: shard.Index, ShardCount: shard.Count,
+	}, nil)
+	opts.Measurement = fleet.measurement
+	defer func() { fleet.measurement.snapshotter = fleet.Summaries }()
 	for _, spec := range shard.Agents {
 		fleet.secrets = append(fleet.secrets, spec.Identity.ClientSecret)
 		if _, exists := fleet.agents[spec.Agent.ClusterID]; exists {
@@ -86,6 +92,7 @@ func (f *Fleet) Run(ctx context.Context) error {
 }
 
 func (f *Fleet) Stop() {
+	f.measurement.fleetStopping()
 	f.mu.Lock()
 	if !f.started {
 		f.mu.Unlock()
@@ -104,6 +111,11 @@ func (f *Fleet) Stop() {
 }
 
 func (f *Fleet) Reconnect(clusterIDs []string) error {
+	reconnect, err := f.measurement.beginReconnect()
+	if err != nil {
+		return err
+	}
+	defer f.measurement.finishInvocation(reconnect)
 	f.mu.Lock()
 	if !f.started {
 		f.mu.Unlock()
@@ -140,6 +152,18 @@ func (f *Fleet) Readiness() error {
 		return fmt.Errorf("agentfleet: %d agents have terminal Run errors", len(f.runErrors))
 	}
 	return nil
+}
+
+func (f *Fleet) ArmMeasurement(req MeasurementArmRequest) (MeasurementStatus, error) {
+	return f.measurement.Arm(req)
+}
+
+func (f *Fleet) StopProduction(ctx context.Context, req MeasurementStopRequest) (MeasurementStatus, error) {
+	return f.measurement.StopProduction(ctx, req)
+}
+
+func (f *Fleet) MeasurementStatus() MeasurementStatus {
+	return f.measurement.Status()
 }
 
 func (f *Fleet) Summaries() []AgentSummary {

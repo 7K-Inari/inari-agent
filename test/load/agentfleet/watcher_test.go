@@ -46,6 +46,42 @@ func TestSyntheticWatcherUsesRealAggregatorForIncrementalAndFullSync(t *testing.
 	}
 }
 
+func TestSyntheticWatcherCloseKeepsAggregatorAliveUntilRunCancellation(t *testing.T) {
+	closed := make(chan struct{})
+	watcher := &SyntheticWatcher{
+		source: capability.SourceCRD, period: time.Hour, productionClosed: closed,
+		items: []*agentv1.Capability{{Kind: agentv1.CapabilityKind_CAPABILITY_KIND_CRD, Name: "widgets.example.io"}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	out, err := watcher.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-out:
+	case <-time.After(time.Second):
+		t.Fatal("initial watcher item was not emitted")
+	}
+	close(closed)
+	select {
+	case _, ok := <-out:
+		if !ok {
+			t.Fatal("production close terminated aggregator input before run cancellation")
+		}
+		t.Fatal("new watcher item was emitted after production close")
+	default:
+	}
+	cancel()
+	select {
+	case _, ok := <-out:
+		if ok {
+			t.Fatal("unexpected item after run cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not stop after run cancellation")
+	}
+}
+
 func waitForEvents(t *testing.T, client *fakeStreamClient, n int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)

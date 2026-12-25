@@ -7,8 +7,9 @@ The 100-agent bulk mode represents **100 protocol identities, not 100 independen
 ## Offline verification
 
 ```sh
-go test ./test/load/agentfleet/...
-go test -race ./test/load/agentfleet/...
+go test -count=1 ./test/load/agentfleet/...
+go test -race -count=1 ./test/load/agentfleet/...
+go test -count=1 ./test/load/agentfleet -run 'RealProtocol|StopProduction|AcceptedCommand|ConcurrentSendAndClose'
 go build ./test/load/agentfleet/cmd/agentfleet
 docker build -f test/load/agentfleet/Dockerfile -t agentfleet:dev .
 ```
@@ -28,6 +29,26 @@ agentfleet run \
 ```
 
 `/healthz` and `/readyz` are unauthenticated probe endpoints. `/summary` and `/reconnect` require `Authorization: Bearer <control-token>`. Per-agent values exist only in sanitized JSON, never as Prometheus labels.
+
+### Closed-generation StopProduction control
+
+A freshly rolled bulk shard can be armed for one `inari.agentfleet.closed-generation/v1` generation. The three additional endpoints use the same run-scoped bearer token and are not available in shape mode:
+
+- `POST /measurement/arm` requires the loaded run ID, a generation ID, the exact raw dataset and captured-shape SHA-256 values, shard index/count, requested G0/G1, and a positive `quiescenceTimeoutMillis`. A conflicting re-arm or run/shard/digest mismatch is rejected without changing the generation. Equivalent replay is idempotent.
+- `POST /measurement/stop-production` requires only the schema, run, and generation. The first call atomically closes independent new admission and records actual G1. Equivalent calls share the same G1, deadline, and C1 capture.
+- `GET /measurement` returns the process/generation identity, requested and actual boundaries, C0/C1 and their digests, activeSeconds, operation totals, and any invalid-reason codes. Raw per-agent output remains access-controlled.
+
+At G0 the harness atomically captures C0. StopProduction does **not** capture C1 at G1. It waits for every accepted command, journal write, terminal ACK/NACK, producer child, and application send to finish, including accepted continuations during quiescence. The existing real `ConnectClient.Send` only enqueues events, so the harness passively observes the real EventStream request body and waits for the corresponding envelope to be handed to the real HTTP transport. This is not a gateway-receipt or durable-persistence claim.
+
+C1 is captured only after accepted work and transport handoff quiesce. Its measurement fields must exactly match a fresh `/summary` read. `activeSeconds` is always actual G1 minus actual G0; quiescence, C1 capture, summary reads, and drain time are excluded. Historical summaries without equivalent boundaries, counters, accepted-work ownership, and finality evidence are **BLOCKED** for future S1/events-2x rate derivation.
+
+A genuinely new post-G1/post-ack invocation, unknown wire frame, untracked counter delta, or observation failure invalidates finality and returns `INCOMPLETE`. Rejected operations never reach the real delegate. Reconnect is rejected once armed; unarmed scenario reconnect behavior is unchanged. `/summary` remains available in every state. The explicit quiescence deadline returns HTTP 504 with `INCOMPLETE`, never a healthy zero or a late promotion to FINAL.
+
+The deterministic offline controls use real OAuth2/Connect round trips. `load-sync-nack` is a test-only InvokeAction action that makes the synthetic execution handler return a terminal FAILED result so the real dispatcher/journal/reconciler NACK path is exercised.
+
+## Offline execution policy
+
+Run only short focused unit, protocol, and race tests locally. Do not start local kind or run uncoordinated long integration suites. GitHub Actions owns the required kind-e2e and long/full CI gates. Any later direct E2E use of the existing inari-e2e namespace requires separate run-specific approval, candidate lock, capacity and cleanup ownership; this control does not authorize a simulator push or live run.
 
 ## Real-registration shape observer
 

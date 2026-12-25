@@ -1,6 +1,9 @@
 package agentfleet
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -44,10 +47,33 @@ func decodeFixture(path string, out any) error {
 }
 
 func LoadDataset(path string, live bool) (*Dataset, error) {
-	var dataset Dataset
-	if err := decodeFixture(path, &dataset); err != nil {
+	file, err := os.Open(path)
+	if err != nil {
 		return nil, fmt.Errorf("agentfleet: read dataset: %w", err)
 	}
+	raw, err := io.ReadAll(io.LimitReader(file, (256<<20)+1))
+	closeErr := file.Close()
+	if err != nil {
+		return nil, fmt.Errorf("agentfleet: read dataset: %w", err)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("agentfleet: read dataset: %w", closeErr)
+	}
+	if len(raw) > 256<<20 {
+		return nil, fmt.Errorf("agentfleet: dataset exceeds fixture size bound")
+	}
+	var dataset Dataset
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&dataset); err != nil {
+		return nil, fmt.Errorf("agentfleet: read dataset: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("agentfleet: fixture contains trailing JSON")
+	}
+	digest := sha256.Sum256(raw)
+	dataset.rawSHA256 = hex.EncodeToString(digest[:])
 	if err := ValidateDataset(&dataset, live); err != nil {
 		return nil, err
 	}

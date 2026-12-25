@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -76,6 +77,77 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"shape": raw, "summary": summary})
 	})
+	measurementController, hasMeasurement := fleet.(interface {
+		ArmMeasurement(MeasurementArmRequest) (MeasurementStatus, error)
+		StopProduction(context.Context, MeasurementStopRequest) (MeasurementStatus, error)
+		MeasurementStatus() MeasurementStatus
+	})
+	mux.HandleFunc("/measurement", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
+			return
+		}
+		if !hasMeasurement {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		writeMeasurementStatus(w, http.StatusOK, measurementController.MeasurementStatus())
+	})
+	mux.HandleFunc("/measurement/arm", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
+			return
+		}
+		if !hasMeasurement {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var request MeasurementArmRequest
+		if err := decodeMeasurementRequest(w, r, &request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		status, err := measurementController.ArmMeasurement(request)
+		if err != nil {
+			w.WriteHeader(measurementHTTPStatus(err))
+			return
+		}
+		writeMeasurementStatus(w, http.StatusOK, status)
+	})
+	mux.HandleFunc("/measurement/stop-production", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authorized(w, r) {
+			return
+		}
+		if !hasMeasurement {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var request MeasurementStopRequest
+		if err := decodeMeasurementRequest(w, r, &request); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		status, err := measurementController.StopProduction(r.Context(), request)
+		if err != nil {
+			w.WriteHeader(measurementHTTPStatus(err))
+			return
+		}
+		code := http.StatusOK
+		if status.TimedOut && status.C1 == nil {
+			code = http.StatusGatewayTimeout
+		}
+		writeMeasurementStatus(w, code, status)
+	})
 	mux.HandleFunc("/reconnect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -120,4 +192,25 @@ func ControlHandlerWithShape(token string, fleet FleetControl, shape ShapeProvid
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
 	})
 	return mux
+}
+
+func decodeMeasurementRequest(w http.ResponseWriter, r *http.Request, out any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	defer func() { _ = r.Body.Close() }()
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("agentfleet: measurement request contains trailing JSON")
+	}
+	return nil
+}
+
+func writeMeasurementStatus(w http.ResponseWriter, code int, status MeasurementStatus) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(status)
 }

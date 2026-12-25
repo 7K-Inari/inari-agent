@@ -131,6 +131,8 @@ func (o *Observation) recordToken(expiry time.Time, elapsed time.Duration, err e
 type ObservedClient struct {
 	client      stream.Client
 	observation *Observation
+	measurement *Measurement
+	agent       string
 	onConnected func(bool)
 	onSend      func(*agentv1.Event)
 }
@@ -147,8 +149,22 @@ func (c *ObservedClient) Run(ctx context.Context) error {
 }
 func (c *ObservedClient) Events() <-chan *agentv1.Event { return c.client.Events() }
 func (c *ObservedClient) Send(ctx context.Context, ev *agentv1.Event) error {
-	err := c.client.Send(ctx, ev)
-	c.observation.recordSend(ev, proto.Size(ev), err)
+	if c.measurement == nil {
+		err := c.client.Send(ctx, ev)
+		c.observation.recordSend(ev, proto.Size(ev), err)
+		if err == nil && c.onSend != nil {
+			c.onSend(ev)
+		}
+		return err
+	}
+	op, err := c.measurement.beginSend(ctx, c.agent, ev)
+	if err != nil {
+		return err
+	}
+	err = c.client.Send(ctx, ev)
+	c.measurement.finishSend(op, ev, proto.Size(ev), err, func() {
+		c.observation.recordSend(ev, proto.Size(ev), err)
+	})
 	if err == nil && c.onSend != nil {
 		c.onSend(ev)
 	}
