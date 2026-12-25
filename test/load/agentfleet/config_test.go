@@ -1,13 +1,20 @@
 package agentfleet
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 func validDataset() *Dataset {
+	return validDatasetFor(LiveAgentCount, LiveInstanceCount)
+}
+
+func validDatasetFor(agents, instances int) *Dataset {
 	d := &Dataset{
 		SchemaVersion:             "v1",
 		RunID:                     "e2e-run-load",
@@ -17,7 +24,7 @@ func validDataset() *Dataset {
 		CapabilityIntervalSeconds: 300,
 		StatusIntervalSeconds:     60,
 	}
-	for i := 0; i < LiveAgentCount; i++ {
+	for i := 0; i < agents; i++ {
 		a := AgentSpec{
 			TenantID:  "org:e2e",
 			ClusterID: fmt.Sprintf("e2e-run-load-c%03d", i),
@@ -25,7 +32,7 @@ func validDataset() *Dataset {
 				Kind: "crd", Group: "example.io", Name: fmt.Sprintf("widgets%d.example.io", i), Version: "v1", ManagementMode: "observe-only",
 			}},
 		}
-		for j := 0; j < LiveInstanceCount/LiveAgentCount; j++ {
+		for j := 0; j < instances/agents; j++ {
 			a.Statuses = append(a.Statuses, StatusSpec{Resource: ResourceRefSpec{
 				Kind: "Application", Name: fmt.Sprintf("inari-instance-%d-%d", i, j), Namespace: "argocd",
 			}, Health: "healthy", Sync: "synced"})
@@ -74,6 +81,34 @@ func TestValidateDatasetLiveShapeAndEnvelope(t *testing.T) {
 	wrongInstances.Agents[0].Statuses = wrongInstances.Agents[0].Statuses[:49]
 	if err := ValidateDataset(wrongInstances, true); err == nil || !strings.Contains(err.Error(), "5000") {
 		t.Fatalf("4,999-instance error = %v, want exact 5,000-instance gate", err)
+	}
+}
+
+func TestLoadDatasetAcceptsExplicitDiagnostic200Profile(t *testing.T) {
+	dataset := validDatasetFor(200, 10000)
+	raw, err := json.Marshal(dataset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture map[string]any
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	fixture["profile"] = "diagnostic-200"
+	raw, err = json.Marshal(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "dataset.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDataset(path, true)
+	if err != nil {
+		t.Fatalf("valid diagnostic-200 dataset rejected: %v", err)
+	}
+	if len(loaded.Agents) != 200 {
+		t.Fatalf("diagnostic agents = %d, want 200", len(loaded.Agents))
 	}
 }
 

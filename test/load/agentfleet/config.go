@@ -17,6 +17,16 @@ const (
 	LiveAgentCount    = 100
 	LiveInstanceCount = 5000
 	LiveSyncCount     = 50
+
+	DiagnosticAgentCount    = 200
+	DiagnosticInstanceCount = 10000
+)
+
+type DatasetProfile string
+
+const (
+	DatasetProfileRelease       DatasetProfile = "release"
+	DatasetProfileDiagnostic200 DatasetProfile = "diagnostic-200"
 )
 
 // CapabilitySpec is the serializable form of a synthetic watcher item. The
@@ -69,15 +79,16 @@ type AgentSpec struct {
 
 // Dataset is shared by the server generator and agent simulator.
 type Dataset struct {
-	SchemaVersion             string      `json:"schemaVersion"`
-	RunID                     string      `json:"runId"`
-	ShapeSHA256               string      `json:"shapeSha256"`
-	ShapeSource               string      `json:"shapeSource"`
-	CapturedAt                time.Time   `json:"capturedAt"`
-	CommandTimeout            string      `json:"commandTimeout,omitempty"`
-	CapabilityIntervalSeconds float64     `json:"capabilityIntervalSeconds,omitempty"`
-	StatusIntervalSeconds     float64     `json:"statusIntervalSeconds,omitempty"`
-	Agents                    []AgentSpec `json:"agents"`
+	SchemaVersion             string         `json:"schemaVersion"`
+	Profile                   DatasetProfile `json:"profile,omitempty"`
+	RunID                     string         `json:"runId"`
+	ShapeSHA256               string         `json:"shapeSha256"`
+	ShapeSource               string         `json:"shapeSource"`
+	CapturedAt                time.Time      `json:"capturedAt"`
+	CommandTimeout            string         `json:"commandTimeout,omitempty"`
+	CapabilityIntervalSeconds float64        `json:"capabilityIntervalSeconds,omitempty"`
+	StatusIntervalSeconds     float64        `json:"statusIntervalSeconds,omitempty"`
+	Agents                    []AgentSpec    `json:"agents"`
 }
 
 // Identity is mounted separately from Dataset because ClientSecret is sensitive.
@@ -136,7 +147,15 @@ func ValidateDataset(d *Dataset, live bool) error {
 	if len(d.Agents) == 0 {
 		return errors.New("agentfleet: dataset has no agents")
 	}
+	expectedAgents, expectedInstances := LiveAgentCount, LiveInstanceCount
 	if live {
+		switch d.Profile {
+		case "", DatasetProfileRelease:
+		case DatasetProfileDiagnostic200:
+			expectedAgents, expectedInstances = DiagnosticAgentCount, DiagnosticInstanceCount
+		default:
+			return fmt.Errorf("agentfleet: unsupported live dataset profile %q", d.Profile)
+		}
 		if d.ShapeSource != "real-agent" {
 			return fmt.Errorf("agentfleet: live shape source must be real-agent, got %q", d.ShapeSource)
 		}
@@ -147,8 +166,8 @@ func ValidateDataset(d *Dataset, live bool) error {
 		if d.CapturedAt.IsZero() {
 			return errors.New("agentfleet: live shape capture timestamp is required")
 		}
-		if len(d.Agents) != LiveAgentCount {
-			return fmt.Errorf("agentfleet: live dataset has %d agents, want 100", len(d.Agents))
+		if len(d.Agents) != expectedAgents {
+			return fmt.Errorf("agentfleet: live dataset has %d agents, want %d", len(d.Agents), expectedAgents)
 		}
 		if d.CapabilityIntervalSeconds <= 0 || d.StatusIntervalSeconds <= 0 {
 			return errors.New("agentfleet: measured capability/status intervals are required")
@@ -180,8 +199,8 @@ func ValidateDataset(d *Dataset, live bool) error {
 		}
 		instances += len(a.Statuses)
 	}
-	if live && instances != LiveInstanceCount {
-		return fmt.Errorf("agentfleet: live dataset has %d instances, want 5000", instances)
+	if live && instances != expectedInstances {
+		return fmt.Errorf("agentfleet: live dataset has %d instances, want %d", instances, expectedInstances)
 	}
 	return nil
 }
