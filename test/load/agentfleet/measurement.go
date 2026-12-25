@@ -367,22 +367,24 @@ func (m *Measurement) statusLocked() MeasurementStatus {
 	return status
 }
 
-func (m *Measurement) beginSend(_ context.Context, agent string, ev *agentv1.Event) (*measurementOperation, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Measurement) beginSend(ctx context.Context, agent string, ev *agentv1.Event) (*measurementOperation, error) {
 	if ev == nil {
 		return nil, fmt.Errorf("agentfleet: nil measured event")
 	}
+	if isMeasurementCommandResult(ev) {
+		return m.beginCommandResultSend(agent, ev)
+	}
+	if parent, ok := ctx.Value(measurementContextKey{}).(*measurementOperation); ok {
+		return m.beginAttributedSend(parent, ev)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.state != MeasurementIdle && m.state != MeasurementArmed && m.state != MeasurementActive {
 		m.rejected["send"]++
 		m.invalidateLocked("POST_G1_ADMISSION")
 		return nil, fmt.Errorf("agentfleet: production admission is closed")
 	}
-	op := m.newOperationLocked(agent, "send", nil)
-	op.eventID, op.eventType = ev.EventId, ev.Type
-	key := measurementWireKey(agent, ev)
-	m.wirePending[key] = append(m.wirePending[key], op)
-	return op, nil
+	return m.newSendOperationLocked(agent, ev, nil), nil
 }
 
 func (m *Measurement) newOperationLocked(agent, kind string, parent *measurementOperation) *measurementOperation {
@@ -496,6 +498,9 @@ func (m *Measurement) tryCompleteOperationLocked(op *measurementOperation) {
 	}
 	delete(m.operations, op.id)
 	m.completed[op.kind]++
+	if op.kind == "command" {
+		m.removeCommandLocked(op)
+	}
 	parent := op.parent
 	if parent != nil {
 		parent.children--
