@@ -33,6 +33,14 @@ jobs:
           ASSETS=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@latest use -p path)
           echo "KUBEBUILDER_ASSETS=$ASSETS" >> "$GITHUB_ENV"
       - run: go test ./... -coverprofile cover.out
+      - name: Race-test closed-generation agent fleet controls
+        run: go test -race -count=1 ./test/load/agentfleet/...
+      - name: Keep production binaries independent of the test fleet
+        run: |
+          if go list -deps ./cmd ./cmd/inari-tunnel-agent | grep -F 'github.com/7K-Inari/inari-agent/test/load/agentfleet'; then
+            echo 'production binary unexpectedly depends on test/load/agentfleet'
+            exit 1
+          fi
       - run: hack/check-footprint_test.sh
       - run: hack/check-release-workflow_test.sh
       - run: hack/release-recovery_test.sh

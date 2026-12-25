@@ -312,7 +312,7 @@ func TestRealProtocolAcceptedACKAndNACKQuiesceAfterClose(t *testing.T) {
 			terminal := harness.waitForEvent(t, func(ev *agentv1.Event) bool { return agentv1.EventTypeFromString(ev.Type) == test.eventType })
 			var ack agentv1.CommandAck
 			if err := terminal.Payload.UnmarshalTo(&ack); err != nil || ack.CommandId != commandID || ack.Result != test.result {
-				t.Fatalf("terminal payload = %+v, %v", ack, err)
+				t.Fatalf("terminal payload = %+v, %v", &ack, err)
 			}
 			status = harness.measurement.Status()
 			if !status.Finality || status.C1.Agents[0].Messages[terminal.Type] != 1 || status.C1.Agents[0].CommandEffects != 1 {
