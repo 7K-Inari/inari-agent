@@ -46,7 +46,11 @@ func (l *ExecutionLedger) Handler(clusterID string) command.KindHandler {
 		l.mu.Lock()
 		l.byID[req.CommandId]++
 		l.mu.Unlock()
-		return agentv1.CommandResult_COMMAND_RESULT_APPLIED, "applied by agentfleet for " + clusterID, nil
+		result := agentv1.CommandResult_COMMAND_RESULT_APPLIED
+		if req.Action == "load-sync-nack" {
+			result = agentv1.CommandResult_COMMAND_RESULT_FAILED
+		}
+		return result, "applied by agentfleet for " + clusterID, nil
 	}
 }
 

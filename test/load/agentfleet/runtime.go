@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,13 +28,15 @@ const simulatorNamespace = "inari-system"
 
 // RuntimeOptions controls synthetic behavior while leaving protocol code real.
 type RuntimeOptions struct {
-	CapabilityInterval time.Duration
-	StatusInterval     time.Duration
-	ApplyLatency       time.Duration
-	SendTimeout        time.Duration
-	Kube               kubernetes.Interface
-	Ledger             *ExecutionLedger
-	Observation        *Observation
+	CapabilityInterval  time.Duration
+	StatusInterval      time.Duration
+	ApplyLatency        time.Duration
+	SendTimeout         time.Duration
+	Kube                kubernetes.Interface
+	Ledger              *ExecutionLedger
+	Observation         *Observation
+	Measurement         *Measurement
+	HTTPClientDecorator func(connecthttp.HTTPClient) connecthttp.HTTPClient
 }
 
 // SimulatedAgent owns one real reconciler lifecycle. The fake client is kept
@@ -42,6 +45,7 @@ type SimulatedAgent struct {
 	Spec        RuntimeSpec
 	Observation *Observation
 	Ledger      *ExecutionLedger
+	measurement *Measurement
 
 	opts       RuntimeOptions
 	kube       kubernetes.Interface
@@ -82,15 +86,27 @@ func NewSimulatedAgent(spec RuntimeSpec, opts RuntimeOptions) (*SimulatedAgent, 
 	if err != nil {
 		return nil, err
 	}
+	if opts.Measurement != nil {
+		for _, watcher := range watchers {
+			watcher.(*SyntheticWatcher).productionClosed = opts.Measurement.ProductionClosed()
+		}
+	}
 	dispatcher := command.NewDispatcher()
-	journal := command.NewConfigMapJournal(kube, simulatorNamespace, "inari-agent-command-journal")
+	var journal command.Journal = command.NewConfigMapJournal(kube, simulatorNamespace, "inari-agent-command-journal")
+	if opts.Measurement != nil {
+		journal = &measurementCommandJournal{delegate: journal, measurement: opts.Measurement, agent: spec.Agent.ClusterID}
+	}
 	if err := dispatcher.AttachJournal(context.Background(), journal); err != nil {
 		return nil, err
 	}
 	dispatcher.Register(agentv1.EventType_EVENT_TYPE_INVOKE_ACTION, ledger.Handler(spec.Agent.ClusterID))
 
-	a := &SimulatedAgent{Spec: spec, Observation: obs, Ledger: ledger, opts: opts, kube: kube}
+	a := &SimulatedAgent{Spec: spec, Observation: obs, Ledger: ledger, measurement: opts.Measurement, opts: opts, kube: kube}
 	a.producer = NewProducer(spec.Agent.ClusterID, nil, spec.Agent.Statuses, spec.Agent.Addons, opts.SendTimeout)
+	var handler command.Handler = dispatcher
+	if opts.Measurement != nil {
+		handler = &measurementCommandHandler{delegate: dispatcher, measurement: opts.Measurement, agent: spec.Agent.ClusterID, effects: ledger.Summary}
+	}
 	a.reconciler = &controller.AgentReconciler{
 		Log:             logr.Discard(),
 		SystemNamespace: simulatorNamespace,
@@ -99,7 +115,7 @@ func NewSimulatedAgent(spec RuntimeSpec, opts RuntimeOptions) (*SimulatedAgent, 
 		NewWatchers: func(kubernetes.Interface, dynamic.Interface, metadata.Interface) []capability.Watcher {
 			return watchers
 		},
-		Handler: dispatcher,
+		Handler: handler,
 	}
 	a.reconciler.NewStreamClient = a.newStreamClient
 	return a, nil
@@ -132,10 +148,27 @@ func (a *SimulatedAgent) newStreamClient(creds *registration.Credentials, client
 		Observation: a.Observation,
 	}
 	realClient := stream.NewConnectClient(creds.ControlPlane, token, "agentfleet-v1", creds.TenantID, checksum)
-	observed := &ObservedClient{client: realClient, observation: a.Observation}
+	if a.measurement != nil {
+		realClient.HTTPClient = newWireObservingHTTPClient(realClient.HTTPClient, &measurementWireSink{measurement: a.measurement, agent: a.Spec.Agent.ClusterID})
+		if a.opts.HTTPClientDecorator != nil {
+			realClient.HTTPClient = a.opts.HTTPClientDecorator(realClient.HTTPClient)
+		}
+	}
+	observed := &ObservedClient{client: realClient, observation: a.Observation, measurement: a.measurement, agent: a.Spec.Agent.ClusterID}
 	observed.onConnected = func(connected bool) {
 		if connected {
-			go func() { _ = a.producer.Snapshot(context.Background()) }()
+			go func() {
+				ctx := context.Background()
+				if observed.measurement != nil {
+					producerCtx, finish, err := observed.measurement.beginProducer(ctx, a.Spec.Agent.ClusterID)
+					if err != nil {
+						return
+					}
+					ctx = producerCtx
+					defer finish()
+				}
+				_ = a.producer.Snapshot(ctx)
+			}()
 		}
 	}
 	a.producer.SetClient(observed)
@@ -173,16 +206,39 @@ func (a *SimulatedAgent) Run(ctx context.Context) error {
 func (a *SimulatedAgent) runProducer(ctx context.Context) {
 	ticker := time.NewTicker(a.opts.StatusInterval)
 	defer ticker.Stop()
+	var productionClosed <-chan struct{}
+	if a.measurement != nil {
+		productionClosed = a.measurement.ProductionClosed()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-productionClosed:
+			return
 		case <-ticker.C:
+			if a.measurement != nil {
+				select {
+				case <-productionClosed:
+					return
+				default:
+				}
+			}
 			a.mu.Lock()
 			ready := a.stream != nil
 			a.mu.Unlock()
 			if ready {
-				_ = a.producer.Tick(ctx)
+				producerCtx := ctx
+				finish := func() {}
+				if a.measurement != nil {
+					var err error
+					producerCtx, finish, err = a.measurement.beginProducer(ctx, a.Spec.Agent.ClusterID)
+					if err != nil {
+						return
+					}
+				}
+				_ = a.producer.Tick(producerCtx)
+				finish()
 			}
 		}
 	}

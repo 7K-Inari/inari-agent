@@ -89,6 +89,7 @@ type Dataset struct {
 	CapabilityIntervalSeconds float64        `json:"capabilityIntervalSeconds,omitempty"`
 	StatusIntervalSeconds     float64        `json:"statusIntervalSeconds,omitempty"`
 	Agents                    []AgentSpec    `json:"agents"`
+	rawSHA256                 string
 }
 
 // Identity is mounted separately from Dataset because ClientSecret is sensitive.
@@ -109,9 +110,12 @@ type RuntimeSpec struct {
 
 // Shard is a disjoint subset of a fleet.
 type Shard struct {
-	Index  int
-	Count  int
-	Agents []RuntimeSpec
+	Index         int
+	Count         int
+	RunID         string
+	DatasetSHA256 string
+	ShapeSHA256   string
+	Agents        []RuntimeSpec
 }
 
 // ProtoResource converts a serializable ref to the pinned wire type.
@@ -233,7 +237,10 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 		byCluster[id.ClusterID] = id
 	}
 
-	shard := &Shard{Index: index, Count: count, Agents: make([]RuntimeSpec, 0, end-start)}
+	shard := &Shard{
+		Index: index, Count: count, RunID: d.RunID, DatasetSHA256: d.rawSHA256, ShapeSHA256: d.ShapeSHA256,
+		Agents: make([]RuntimeSpec, 0, end-start),
+	}
 	for _, a := range d.Agents[start:end] {
 		id, ok := byCluster[a.ClusterID]
 		if !ok {

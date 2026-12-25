@@ -414,8 +414,9 @@ export CHART_DIR="$(mktemp -d)"
 helm pull "$CHART" --version "$VERSION" --destination "$CHART_DIR"
 tar -xOf "$CHART_DIR/inari-agent-$VERSION.tgz" inari-agent/Chart.yaml |
   grep -Fx "version: $VERSION"
-tar -xOf "$CHART_DIR/inari-agent-$VERSION.tgz" inari-agent/Chart.yaml |
-  grep -Fx "appVersion: \"$TAG\""
+# Helm may serialize appVersion quoted or unquoted; compare its scalar value.
+test "$(tar -xOf "$CHART_DIR/inari-agent-$VERSION.tgz" inari-agent/Chart.yaml |
+  awk '/^appVersion:/ {gsub(/"/, "", $2); print $2}')" = "$TAG"
 test "$(helm template inari-agent "$CHART_DIR/inari-agent-$VERSION.tgz" \
   --set image.tag="$TAG" | grep -Fc "image: \"$IMAGE:$TAG\"")" -eq 2
 ```
