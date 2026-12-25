@@ -15,16 +15,18 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-// RunCLI executes only after explicit run/shape selection and mounted secrets.
+// RunCLI executes only after explicit run/shape/directed-run selection and mounted secrets.
 func RunCLI(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("agentfleet: run or shape command required")
+		return errors.New("agentfleet: run, shape or directed-run command required")
 	}
 	switch args[0] {
 	case "run":
 		return runFleetCLI(ctx, args[1:])
 	case "shape":
 		return runShapeCLI(ctx, args[1:])
+	case "directed-run":
+		return runDirectedCLI(ctx, args[1:])
 	default:
 		return fmt.Errorf("agentfleet: unsupported command %q", args[0])
 	}

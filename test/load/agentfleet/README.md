@@ -30,6 +30,26 @@ agentfleet run \
 
 `/healthz` and `/readyz` are unauthenticated probe endpoints. `/summary` and `/reconnect` require `Authorization: Bearer <control-token>`. Per-agent values exist only in sanitized JSON, never as Prometheus labels.
 
+### Directed endpoint mapping (TEST-ONLY)
+
+`directed-run` is a separate host-side command for the later two-pod transport composition. It does not relax ordinary `run`, `shape`, or `SelectShard`: those paths still require the exact public disposable ingress and reject `--endpoint-map`.
+
+The mapping is a regular 0600 JSON file of at most 64 KiB using `inari.agentfleet.directed-endpoint/v1` and `ownership-transport`. It binds run ID, raw dataset and captured-shape SHA-256, target source/image, selected cluster, one-agent shard arithmetic, target reference hash, and an unexpired case deadline. No credentials, token URL, pod name/UID, or authorization material is allowed. `server-a` maps only to `http://127.0.0.1:18301` with control `127.0.0.1:18401`; `server-b` maps only to `http://127.0.0.1:18302` with control `127.0.0.1:18402`.
+
+After the unchanged `SelectShard` accepts the original public-ingress identity, `SelectDirectedShard` copies only that identity's `ControlPlane` to the mapping address. Dataset, shape, tenant, cluster, client credentials, token URL, and every unselected identity remain unchanged. Only the release 100-agent/5,000-instance profile is accepted, with exactly one selected identity and fixed S1/default apply/send behavior. Arbitrary scenario, rate, duration, backoff, endpoint, or diagnostic flags are rejected.
+
+```sh
+agentfleet directed-run \
+  --dataset=/fixtures/dataset.json \
+  --identities=/run/secrets/one-identity.json \
+  --control-token-file=/run/secrets/control-token \
+  --endpoint-map=/run/private/server-a.json
+```
+
+The host process must own the selected `pod/<name>` port-forward; an in-cluster simulator cannot reach a host loopback listener. Real OAuth2/ConnectRPC registration, stream, command, and ACK code is reused without a fake protocol client. The offline `Directed` tests cover strict mapping/negative controls and two real fixed-loopback h2c gateways, not Kubernetes ownership.
+
+A directed result is **directed-transport-only** and always `ownershipGateSatisfied=false`. It does not prove old-owner drain, stale renewal/release, owner death, REST availability, command loss, the 42-second convergence bound, or the 30-second reconnect bound. Those require the separately authorized full ownership consumer.
+
 ### Closed-generation StopProduction control
 
 A freshly rolled bulk shard can be armed for one `inari.agentfleet.closed-generation/v1` generation. The three additional endpoints use the same run-scoped bearer token and are not available in shape mode:
