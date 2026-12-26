@@ -15,6 +15,7 @@ const (
 	ExpectedNamespace    = "inari-e2e"
 	ExpectedIngress      = "inari-e2e.7kgroup.org"
 	ExpectedAgentIngress = "inari-e2e-gw.7kgroup.org"
+	ExpectedAgentStream  = "http://inari-server.inari-e2e.svc.cluster.local:8080"
 	LiveAgentCount       = 100
 	LiveInstanceCount    = 5000
 	LiveSyncCount        = 50
@@ -260,7 +261,7 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 		if id.ClusterID == "" || id.ClientSecret == "" || id.ClientID == "" || id.TokenURL == "" || id.ControlPlane == "" {
 			return nil, errors.New("agentfleet: incomplete mounted identity")
 		}
-		if id.ControlPlane != "https://"+ExpectedAgentIngress {
+		if id.ControlPlane != "https://"+ExpectedAgentIngress && id.ControlPlane != ExpectedAgentStream {
 			return nil, errors.New("agentfleet: mounted identity targets a non-disposable control plane")
 		}
 		if _, exists := byCluster[id.ClusterID]; exists {

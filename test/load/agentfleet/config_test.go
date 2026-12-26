@@ -112,6 +112,21 @@ func TestLoadDatasetAcceptsExplicitDiagnostic200Profile(t *testing.T) {
 	}
 }
 
+func TestSelectShardAcceptsDisposableInClusterStream(t *testing.T) {
+	dataset := validDataset()
+	identities := identitiesFor(dataset)
+	for i := range identities {
+		identities[i].ControlPlane = ExpectedAgentStream
+	}
+	shard, err := SelectShard(dataset, identities[:25], 0, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shard.Agents) != 25 || shard.Agents[0].Identity.ControlPlane != ExpectedAgentStream {
+		t.Fatalf("in-cluster stream identity was not preserved: %+v", shard.Agents[0].Identity)
+	}
+}
+
 func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
 	d := validDataset()
 	ids := identitiesFor(d)
