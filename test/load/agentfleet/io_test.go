@@ -53,6 +53,49 @@ func TestLoadFixturesStrictlyWithoutSecretDataset(t *testing.T) {
 	}
 }
 
+func TestLoadDatasetResolvesTemplatesWithoutChangingRawDigest(t *testing.T) {
+	dataset := validDataset()
+	template := dataset.Agents[0].Capabilities[0]
+	template.Name = "shared-template.example.io"
+	template.Schema = json.RawMessage(`{"type":"object"}`)
+	template.UIHints = json.RawMessage(`{"icon":"widget"}`)
+	wantNames := make([]string, len(dataset.Agents))
+	zero := 0
+	for i := range dataset.Agents {
+		wantNames[i] = dataset.Agents[i].Capabilities[0].Name
+		dataset.Agents[i].Capabilities = []CapabilitySpec{{Name: wantNames[i], TemplateIndex: &zero}}
+	}
+	dataset.CapabilityTemplates = []CapabilitySpec{template}
+	raw, err := json.Marshal(dataset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "dataset.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadDataset(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(raw)
+	if loaded.rawSHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("raw dataset SHA-256 = %q, want %x", loaded.rawSHA256, digest)
+	}
+	for i, agent := range loaded.Agents {
+		capability := agent.Capabilities[0]
+		if capability.Name != wantNames[i] || capability.Kind != template.Kind || capability.ManagementMode != template.ManagementMode || string(capability.Schema) != string(template.Schema) || string(capability.UIHints) != string(template.UIHints) || capability.TemplateIndex != nil {
+			t.Fatalf("agent %d template resolution = %+v", i, capability)
+		}
+	}
+	mixed := loaded.Agents[0].Capabilities[0]
+	mixed.TemplateIndex = &zero
+	loaded.Agents[0].Capabilities[0] = mixed
+	if err := resolveCapabilityTemplates(loaded); err == nil {
+		t.Fatal("mixed inline/template capability was accepted")
+	}
+}
+
 func TestParseRunOptionsRequiresDisposableTarget(t *testing.T) {
 	args := []string{
 		"--dataset=/fixtures/dataset.json", "--identities=/run/secrets/identities.json", "--control-token-file=/run/secrets/token",

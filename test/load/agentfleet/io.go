@@ -74,6 +74,9 @@ func LoadDataset(path string, live bool) (*Dataset, error) {
 	}
 	digest := sha256.Sum256(raw)
 	dataset.rawSHA256 = hex.EncodeToString(digest[:])
+	if err := resolveCapabilityTemplates(&dataset); err != nil {
+		return nil, err
+	}
 	if err := ValidateDataset(&dataset, live); err != nil {
 		return nil, err
 	}
