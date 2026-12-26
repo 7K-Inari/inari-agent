@@ -71,11 +71,12 @@ func (o *Observation) recordSend(ev *agentv1.Event, size int, err error) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	family := protocolEventFamily(ev.Type)
 	if err == nil {
-		o.summary.Messages[ev.Type]++
-		o.summary.Bytes[ev.Type] += int64(size)
+		o.summary.Messages[family]++
+		o.summary.Bytes[family] += int64(size)
 	} else {
-		o.summary.Messages[ev.Type+":send_error"]++
+		o.summary.Messages[family+":send_error"]++
 		o.summary.SendErrors++
 	}
 }

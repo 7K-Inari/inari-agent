@@ -273,7 +273,7 @@ func TestRealProtocolAcceptedInflightSendQuiescesAfterClose(t *testing.T) {
 	harness.gate.Open()
 	harness.waitForEvent(t, func(ev *agentv1.Event) bool { return ev.EventId == event.EventId })
 	status = harness.measurement.Status()
-	generationMessages := status.C1.Agents[0].Messages[event.Type] - status.C0.Agents[0].Messages[event.Type]
+	generationMessages := status.C1.Agents[0].Messages[protocolEventFamily(event.Type)] - status.C0.Agents[0].Messages[protocolEventFamily(event.Type)]
 	if !status.Finality || generationMessages != 1 || status.ActiveSeconds != 1 {
 		t.Fatalf("real accepted send finality = %+v; generationMessages=%d C1=%+v eventType=%q", status, generationMessages, status.C1.Agents, event.Type)
 	}
@@ -315,7 +315,7 @@ func TestRealProtocolAcceptedACKAndNACKQuiesceAfterClose(t *testing.T) {
 				t.Fatalf("terminal payload = %+v, %v", &ack, err)
 			}
 			status = harness.measurement.Status()
-			if !status.Finality || status.C1.Agents[0].Messages[terminal.Type] != 1 || status.C1.Agents[0].CommandEffects != 1 {
+			if !status.Finality || status.C1.Agents[0].Messages[protocolEventFamily(terminal.Type)] != 1 || status.C1.Agents[0].CommandEffects != 1 {
 				t.Fatalf("real terminal finality = %+v", status)
 			}
 			journal, err := harness.agent.kube.CoreV1().ConfigMaps(simulatorNamespace).Get(context.Background(), "inari-agent-command-journal", metav1.GetOptions{})

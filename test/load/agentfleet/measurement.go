@@ -458,8 +458,9 @@ func (m *Measurement) finishSend(op *measurementOperation, ev *agentv1.Event, si
 	if sendErr == nil {
 		if op.generation == 1 {
 			expected := m.expectedForAgentLocked(op.agent)
-			expected.messages[ev.Type]++
-			expected.bytes[ev.Type] += int64(size)
+			family := protocolEventFamily(ev.Type)
+			expected.messages[family]++
+			expected.bytes[family] += int64(size)
 		}
 		if !op.wireSeen {
 			op.awaitingWire = true
@@ -467,7 +468,7 @@ func (m *Measurement) finishSend(op *measurementOperation, ev *agentv1.Event, si
 	} else {
 		if op.generation == 1 {
 			expected := m.expectedForAgentLocked(op.agent)
-			expected.messages[ev.Type+":send_error"]++
+			expected.messages[protocolEventFamily(ev.Type)+":send_error"]++
 			expected.errors++
 		}
 		m.removeWirePendingLocked(op)
