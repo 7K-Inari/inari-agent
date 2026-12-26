@@ -45,7 +45,7 @@ func ValidateShapeOptions(opts ShapeOptions) error {
 		return errors.New("agentfleet: incomplete shape options")
 	}
 	parsed, err := url.Parse(opts.ControlPlane)
-	if err != nil || parsed.Host != ExpectedIngress {
+	if err != nil || parsed.Host != ExpectedAgentIngress {
 		return errors.New("agentfleet: refusing non-disposable shape target")
 	}
 	if !strings.HasPrefix(opts.Namespace, "e2e-") || !strings.Contains(opts.Namespace, "-load") {

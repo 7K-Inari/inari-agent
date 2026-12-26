@@ -90,7 +90,7 @@ func LoadDirectedEndpoint(path string) (*DirectedEndpoint, error) {
 	if endpoint.SchemaVersion != DirectedEndpointSchemaVersion || endpoint.Purpose != DirectedEndpointPurpose {
 		return nil, errors.New("agentfleet: invalid directed endpoint schema or purpose")
 	}
-	if !validRunID(endpoint.RunID) || endpoint.Namespace != ExpectedNamespace || endpoint.PublicControlPlane != "https://"+ExpectedIngress {
+	if !validRunID(endpoint.RunID) || endpoint.Namespace != ExpectedNamespace || endpoint.PublicControlPlane != "https://"+ExpectedAgentIngress {
 		return nil, errors.New("agentfleet: directed endpoint has invalid run or disposable target")
 	}
 	if !exactLowerHex(endpoint.DatasetSHA256, 32) || !exactLowerHex(endpoint.ShapeSHA256, 32) || !exactLowerHex(endpoint.TargetRefSHA256, 32) {

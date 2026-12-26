@@ -83,7 +83,7 @@ func runShapeCLI(ctx context.Context, args []string) error {
 	flags.SetOutput(io.Discard)
 	var opts ShapeOptions
 	var bootstrapPath, controlPath, listenAddress, helmNamespaces string
-	flags.StringVar(&opts.ControlPlane, "control-plane", "https://"+ExpectedIngress, "control plane URL")
+	flags.StringVar(&opts.ControlPlane, "control-plane", "https://"+ExpectedAgentIngress, "control plane URL")
 	flags.StringVar(&opts.TenantID, "tenant-id", "", "tenant ID")
 	flags.StringVar(&opts.Namespace, "namespace", "", "run-scoped canary namespace")
 	flags.StringVar(&bootstrapPath, "bootstrap-token-file", "", "optional mounted one-time token")

@@ -17,7 +17,7 @@ func validDirectedFixture() (*Dataset, []Identity, *DirectedEndpoint) {
 		SchemaVersion: DirectedEndpointSchemaVersion, Purpose: DirectedEndpointPurpose,
 		RunID: dataset.RunID, DatasetSHA256: dataset.rawSHA256, ShapeSHA256: dataset.ShapeSHA256,
 		TargetSHA: strings.Repeat("c", 40), TargetImageDigest: "sha256:" + strings.Repeat("d", 64),
-		Namespace: ExpectedNamespace, PublicControlPlane: "https://" + ExpectedIngress,
+		Namespace: ExpectedNamespace, PublicControlPlane: "https://" + ExpectedAgentIngress,
 		EndpointID: "server-a", ClusterID: dataset.Agents[0].ClusterID,
 		ShardIndex: 0, ShardCount: LiveAgentCount,
 		Address: "http://127.0.0.1:18301", ControlAddress: "127.0.0.1:18401",
@@ -56,7 +56,7 @@ func TestSelectDirectedShardCopiesOnlyControlPlane(t *testing.T) {
 	if len(shard.Agents) != 1 || shard.Agents[0].Identity.ControlPlane != endpoint.Address {
 		t.Fatalf("directed shard = %+v", shard)
 	}
-	if identities[0].ControlPlane != "https://"+ExpectedIngress || dataset.Agents[0].ClusterID != endpoint.ClusterID {
+	if identities[0].ControlPlane != "https://"+ExpectedAgentIngress || dataset.Agents[0].ClusterID != endpoint.ClusterID {
 		t.Fatal("original identity or dataset was mutated")
 	}
 	if shard.Agents[0].Identity.ClientSecret != identities[0].ClientSecret || shard.Agents[0].Identity.TokenURL != identities[0].TokenURL {

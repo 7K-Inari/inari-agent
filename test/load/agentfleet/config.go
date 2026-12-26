@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	ExpectedNamespace = "inari-e2e"
-	ExpectedIngress   = "inari-e2e.7kgroup.org"
-	LiveAgentCount    = 100
-	LiveInstanceCount = 5000
-	LiveSyncCount     = 50
+	ExpectedNamespace    = "inari-e2e"
+	ExpectedIngress      = "inari-e2e.7kgroup.org"
+	ExpectedAgentIngress = "inari-e2e-gw.7kgroup.org"
+	LiveAgentCount       = 100
+	LiveInstanceCount    = 5000
+	LiveSyncCount        = 50
 
 	DiagnosticAgentCount    = 200
 	DiagnosticInstanceCount = 10000
@@ -228,7 +229,7 @@ func SelectShard(d *Dataset, identities []Identity, index, count int) (*Shard, e
 		if id.ClusterID == "" || id.ClientSecret == "" || id.ClientID == "" || id.TokenURL == "" || id.ControlPlane == "" {
 			return nil, errors.New("agentfleet: incomplete mounted identity")
 		}
-		if id.ControlPlane != "https://"+ExpectedIngress {
+		if id.ControlPlane != "https://"+ExpectedAgentIngress {
 			return nil, errors.New("agentfleet: mounted identity targets a non-disposable control plane")
 		}
 		if _, exists := byCluster[id.ClusterID]; exists {
