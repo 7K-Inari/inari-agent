@@ -33,14 +33,15 @@ const (
 // CapabilitySpec is the serializable form of a synthetic watcher item. The
 // watcher converts it to the pinned protobuf before using the real aggregator.
 type CapabilitySpec struct {
-	Kind           string          `json:"kind"`
+	Kind           string          `json:"kind,omitempty"`
 	Group          string          `json:"group,omitempty"`
 	Name           string          `json:"name"`
 	Version        string          `json:"version,omitempty"`
 	Schema         json.RawMessage `json:"schema,omitempty"`
 	UIHints        json.RawMessage `json:"uiHints,omitempty"`
-	ManagementMode string          `json:"managementMode"`
+	ManagementMode string          `json:"managementMode,omitempty"`
 	Action         string          `json:"action,omitempty"`
+	TemplateIndex  *int            `json:"templateIndex,omitempty"`
 }
 
 // ResourceRefSpec identifies a server-seeded resource instance.
@@ -80,16 +81,17 @@ type AgentSpec struct {
 
 // Dataset is shared by the server generator and agent simulator.
 type Dataset struct {
-	SchemaVersion             string         `json:"schemaVersion"`
-	Profile                   DatasetProfile `json:"profile,omitempty"`
-	RunID                     string         `json:"runId"`
-	ShapeSHA256               string         `json:"shapeSha256"`
-	ShapeSource               string         `json:"shapeSource"`
-	CapturedAt                time.Time      `json:"capturedAt"`
-	CommandTimeout            string         `json:"commandTimeout,omitempty"`
-	CapabilityIntervalSeconds float64        `json:"capabilityIntervalSeconds,omitempty"`
-	StatusIntervalSeconds     float64        `json:"statusIntervalSeconds,omitempty"`
-	Agents                    []AgentSpec    `json:"agents"`
+	SchemaVersion             string           `json:"schemaVersion"`
+	Profile                   DatasetProfile   `json:"profile,omitempty"`
+	RunID                     string           `json:"runId"`
+	ShapeSHA256               string           `json:"shapeSha256"`
+	ShapeSource               string           `json:"shapeSource"`
+	CapturedAt                time.Time        `json:"capturedAt"`
+	CommandTimeout            string           `json:"commandTimeout,omitempty"`
+	CapabilityIntervalSeconds float64          `json:"capabilityIntervalSeconds,omitempty"`
+	StatusIntervalSeconds     float64          `json:"statusIntervalSeconds,omitempty"`
+	CapabilityTemplates       []CapabilitySpec `json:"capabilityTemplates,omitempty"`
+	Agents                    []AgentSpec      `json:"agents"`
 	rawSHA256                 string
 }
 
@@ -134,6 +136,35 @@ func validRunID(runID string) bool {
 		}
 	}
 	return true
+}
+
+// resolveCapabilityTemplates expands references only after the raw digest has
+// been computed. Legacy inline capabilities remain unchanged. Reference-bearing
+// entries carry only their generated name and template index; every schema,
+// UI hint, and protocol attribute comes from the single shared template.
+func resolveCapabilityTemplates(d *Dataset) error {
+	for i := range d.Agents {
+		for j := range d.Agents[i].Capabilities {
+			capability := &d.Agents[i].Capabilities[j]
+			if capability.TemplateIndex == nil {
+				continue
+			}
+			index := *capability.TemplateIndex
+			if index < 0 || index >= len(d.CapabilityTemplates) {
+				return fmt.Errorf("agentfleet: agent %d capability %d has invalid template index %d", i, j, index)
+			}
+			if capability.Kind != "" || capability.Group != "" || capability.Version != "" || capability.ManagementMode != "" || capability.Action != "" || len(capability.Schema) != 0 || len(capability.UIHints) != 0 {
+				return fmt.Errorf("agentfleet: agent %d capability %d mixes a template reference with inline fields", i, j)
+			}
+			template := d.CapabilityTemplates[index]
+			if template.TemplateIndex != nil {
+				return fmt.Errorf("agentfleet: capability template %d is recursively referenced", index)
+			}
+			template.Name = capability.Name
+			*capability = template
+		}
+	}
+	return nil
 }
 
 // ValidateDataset checks the public fixture contract. Live runs deliberately
