@@ -47,7 +47,7 @@ func identitiesFor(d *Dataset) []Identity {
 	for _, a := range d.Agents {
 		out = append(out, Identity{
 			TenantID: a.TenantID, ClusterID: a.ClusterID, ClientID: "cluster-" + a.ClusterID,
-			ClientSecret: "mounted-secret", TokenURL: "https://auth.example/token", ControlPlane: "https://inari-e2e.7kgroup.org",
+			ClientSecret: "mounted-secret", TokenURL: "https://auth.example/token", ControlPlane: "https://" + ExpectedAgentIngress,
 		})
 	}
 	return out
@@ -145,7 +145,7 @@ func TestSelectShardIsDisjointAndSecretBound(t *testing.T) {
 	if _, err := SelectShard(d, ids[:25], 0, 4); err == nil || !strings.Contains(err.Error(), "disposable") {
 		t.Fatalf("non-disposable mounted control plane error = %v", err)
 	}
-	ids[0].ControlPlane = "https://inari-e2e.7kgroup.org"
+	ids[0].ControlPlane = "https://" + ExpectedAgentIngress
 
 	ids[0].ClusterID = "wrong"
 	if _, err := SelectShard(d, ids, 0, 4); err == nil || !strings.Contains(err.Error(), "identity") {

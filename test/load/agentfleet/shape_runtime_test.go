@@ -9,7 +9,7 @@ import (
 
 func TestValidateShapeOptionsRequiresRealTargetAndFixedWindow(t *testing.T) {
 	opts := ShapeOptions{
-		RestConfig: &rest.Config{}, ControlPlane: "https://inari-e2e.7kgroup.org", TenantID: "org:e2e",
+		RestConfig: &rest.Config{}, ControlPlane: "https://" + ExpectedAgentIngress, TenantID: "org:e2e",
 		Namespace: "e2e-run-load-canary", CaptureDuration: 15 * time.Minute,
 	}
 	if err := ValidateShapeOptions(opts); err != nil {
@@ -23,5 +23,9 @@ func TestValidateShapeOptionsRequiresRealTargetAndFixedWindow(t *testing.T) {
 	opts.ControlPlane = "https://production.example.com"
 	if err := ValidateShapeOptions(opts); err == nil {
 		t.Fatal("non-disposable control plane passed")
+	}
+	opts.ControlPlane = "https://" + ExpectedIngress
+	if err := ValidateShapeOptions(opts); err == nil {
+		t.Fatal("REST-only host passed as the agent control plane")
 	}
 }
