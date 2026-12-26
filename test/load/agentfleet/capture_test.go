@@ -49,6 +49,11 @@ func TestShapeCaptureFreezesProtocolDistributions(t *testing.T) {
 	if len(raw.Capabilities) != 1 || raw.Capabilities[0].ManagementMode != "observe-only" || len(raw.Statuses) != 1 || len(raw.Addons) != 1 {
 		t.Fatalf("raw replay templates missing: %+v", raw)
 	}
+	for i, want := range []string{"EVENT_TYPE_CAPABILITY_UPDATE", "EVENT_TYPE_CAPABILITY_UPDATE", "EVENT_TYPE_STATUS_UPDATE", "EVENT_TYPE_REPORT_ADDONS"} {
+		if raw.Samples[i].Type != want {
+			t.Fatalf("sample %d family = %q, want %q", i, raw.Samples[i].Type, want)
+		}
+	}
 
 	// An explicitly empty terminal chunk is distinguished from data chunks.
 	terminalPayload, _ := anypb.New(&agentv1.CapabilityUpdate{FullSync: true})

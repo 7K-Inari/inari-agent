@@ -93,7 +93,7 @@ func TestObservedClientProducerAndCapabilityFamiliesReconcile(t *testing.T) {
 	sent := delegate.sentEvents()
 	wantBytes := map[string]int64{}
 	for _, event := range sent {
-		wantBytes[event.Type] += int64(proto.Size(event))
+		wantBytes[protocolEventFamily(event.Type)] += int64(proto.Size(event))
 	}
 	for i, event := range sent {
 		event.Sequence = int64(i + 1)
@@ -107,11 +107,12 @@ func TestObservedClientProducerAndCapabilityFamiliesReconcile(t *testing.T) {
 		t.Fatalf("family finality = %+v", status)
 	}
 	for _, event := range sent {
-		if got := status.C1.Agents[0].Messages[event.Type]; got != 1 {
+		family := protocolEventFamily(event.Type)
+		if got := status.C1.Agents[0].Messages[family]; got != 1 {
 			t.Fatalf("family %s messages = %d, want 1", event.Type, got)
 		}
-		if got := status.C1.Agents[0].Bytes[event.Type]; got != wantBytes[event.Type] {
-			t.Fatalf("family %s bytes = %d, want %d", event.Type, got, wantBytes[event.Type])
+		if got := status.C1.Agents[0].Bytes[family]; got != wantBytes[family] {
+			t.Fatalf("family %s bytes = %d, want %d", event.Type, got, wantBytes[family])
 		}
 	}
 	if status.Completed["producer"] != 1 || status.Completed["send"] != 3 {
@@ -183,8 +184,8 @@ func TestProducerInvocationAcceptedBeforeG1IncludesLaterChildren(t *testing.T) {
 	if !status.Finality || slices.Contains(status.InvalidReasons, "POST_G1_ADMISSION") {
 		t.Fatalf("accepted producer children invalidated: %+v", status)
 	}
-	statusFamily := agentv1.EventTypeString(agentv1.EventType_EVENT_TYPE_STATUS_UPDATE)
-	addonFamily := addonscan.ReportAddonsEventType
+	statusFamily := protocolEventFamily(agentv1.EventTypeString(agentv1.EventType_EVENT_TYPE_STATUS_UPDATE))
+	addonFamily := protocolEventFamily(addonscan.ReportAddonsEventType)
 	if got := status.C1.Agents[0].Messages[statusFamily]; got != 2 {
 		t.Fatalf("status children = %d, want 2", got)
 	}

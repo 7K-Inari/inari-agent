@@ -82,7 +82,7 @@ agentfleet shape \
   --metrics-bind-address=:8080 --health-probe-bind-address=:8081
 ```
 
-The chart's health/metrics arguments are accepted. Raw `/shape` and its summary require the control token; pending or empty captures return conflict and block live dataset generation. Raw shape templates belong only in access-controlled external storage.
+The chart's health/metrics arguments are accepted. Raw `/shape` and its summary require the control token; pending or empty captures return conflict and block live dataset generation. Raw shape templates belong only in access-controlled external storage. Known versioned wire event types are normalized to enum-family labels in shape samples and summary/closed-generation counters; unknown extension names remain unchanged and actual wire events are never rewritten.
 
 ## Safety
 

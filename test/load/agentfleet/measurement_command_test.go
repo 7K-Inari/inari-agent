@@ -127,8 +127,8 @@ func TestAcceptedCommandJournalAndTerminalResultQuiesceAfterG1(t *testing.T) {
 			}
 			resultEvent.Sequence = 1
 			m.finishSend(send, resultEvent, 20, nil, func() {
-				summary.Messages[resultEvent.Type]++
-				summary.Bytes[resultEvent.Type] += 20
+				summary.Messages[protocolEventFamily(resultEvent.Type)]++
+				summary.Bytes[protocolEventFamily(resultEvent.Type)] += 20
 			})
 			if status := m.Status(); status.C1 != nil {
 				t.Fatal("C1 captured before terminal transport handoff")
@@ -138,7 +138,7 @@ func TestAcceptedCommandJournalAndTerminalResultQuiesceAfterG1(t *testing.T) {
 			if !status.Finality || status.C1 == nil {
 				t.Fatalf("final command status = %+v", status)
 			}
-			if got := status.C1.Agents[0].Messages[resultEvent.Type]; got != 1 {
+			if got := status.C1.Agents[0].Messages[protocolEventFamily(resultEvent.Type)]; got != 1 {
 				t.Fatalf("terminal messages = %d, want 1", got)
 			}
 			if status.C1.Agents[0].CommandEffects != 1 || status.Completed["command"] != 1 || status.Completed["journal"] != 1 || status.Completed["send"] != 1 {

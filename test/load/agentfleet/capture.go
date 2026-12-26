@@ -77,7 +77,7 @@ func (c *ShapeCapture) Record(ev *agentv1.Event) {
 	if ev.Time != nil {
 		now = ev.Time.AsTime().UTC()
 	}
-	sample := EventSample{Type: ev.Type, At: now, Bytes: proto.Size(ev)}
+	sample := EventSample{Type: protocolEventFamily(ev.Type), At: now, Bytes: proto.Size(ev)}
 	switch agentv1.EventTypeFromString(ev.Type) {
 	case agentv1.EventType_EVENT_TYPE_CAPABILITY_UPDATE:
 		var update agentv1.CapabilityUpdate
@@ -162,7 +162,7 @@ func (c *ShapeCapture) Freeze() (CapturedShape, ShapeSummary, error) {
 	for _, sample := range raw.Samples {
 		summary.Messages++
 		summary.Bytes += sample.Bytes
-		if sample.Type == addonscan.ReportAddonsEventType {
+		if sample.Type == protocolEventFamily(addonscan.ReportAddonsEventType) {
 			summary.AddonReports++
 		}
 		if sample.FullSync {
