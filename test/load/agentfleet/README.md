@@ -18,7 +18,7 @@ The protocol test uses an in-process OAuth2 endpoint and h2c EventStream server.
 
 ## Bulk run
 
-The server-side orchestrator supplies a captured real-agent dataset and one identity JSON per shard. Large CRD schemas are stored once in `capabilityTemplates` and referenced by generated per-agent `templateIndex` entries; loading resolves those references before validation without changing the raw dataset digest, and legacy inline datasets remain supported. The identities file is mounted as a Kubernetes Secret and is never printed. All live runs require the disposable `inari-e2e` / `inari-e2e.7kgroup.org` target and a mounted control token.
+The server-side orchestrator supplies a captured real-agent dataset and one identity JSON per shard. Large CRD schemas are stored once in `capabilityTemplates` and referenced by generated per-agent `templateIndex` entries; loading resolves those references before validation without changing the raw dataset digest, and legacy inline datasets remain supported. The identities file is mounted as a Kubernetes Secret and is never printed. All live runs require the disposable `inari-e2e` / `inari-e2e.7kgroup.org` target and a mounted control token. Bulk identities may use the exact in-cluster h2c endpoint `http://inari-server.inari-e2e.svc.cluster.local:8080` to avoid public-ingress bottlenecks; registration and directed mappings retain their separate public/disposable contracts.
 
 ```sh
 agentfleet run \
