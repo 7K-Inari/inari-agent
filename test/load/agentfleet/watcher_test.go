@@ -10,6 +10,29 @@ import (
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 )
 
+func TestCapabilitySchemasAreSharedAsImmutableObjects(t *testing.T) {
+	spec := CapabilitySpec{Kind: "crd", Name: "widgets.example.io", ManagementMode: "observe-only", Schema: json.RawMessage(`{"type":"object"}`), UIHints: json.RawMessage(`{"icon":"widget"}`)}
+	first, err := capabilityFromSpec(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := capabilityFromSpec(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Schema != second.Schema || first.UiHints != second.UiHints {
+		t.Fatal("identical schema/UI hints were parsed into separate objects")
+	}
+	watcher := &SyntheticWatcher{source: capability.SourceCRD, period: time.Hour, items: []*agentv1.Capability{first}}
+	out, err := watcher.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := <-out; got != first {
+		t.Fatal("synthetic watcher deep-cloned an immutable capability")
+	}
+}
+
 func TestSyntheticWatcherUsesRealAggregatorForIncrementalAndFullSync(t *testing.T) {
 	specs := []CapabilitySpec{{
 		Kind: "crd", Group: "example.io", Name: "widgets.example.io", Version: "v1",
