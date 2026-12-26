@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/7K-Inari/inari-agent/internal/capability"
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -23,15 +23,22 @@ type SyntheticWatcher struct {
 	productionClosed <-chan struct{}
 }
 
+var immutableStructCache sync.Map // map[string]*structpb.Struct, keyed by exact JSON
+
 func rawStruct(raw json.RawMessage) (*structpb.Struct, error) {
 	if len(raw) == 0 {
 		return nil, nil
+	}
+	key := string(raw)
+	if cached, ok := immutableStructCache.Load(key); ok {
+		return cached.(*structpb.Struct), nil
 	}
 	var out structpb.Struct
 	if err := protojson.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	actual, _ := immutableStructCache.LoadOrStore(key, &out)
+	return actual.(*structpb.Struct), nil
 }
 
 func capabilityFromSpec(spec CapabilitySpec) (*agentv1.Capability, error) {
@@ -133,6 +140,9 @@ func (w *SyntheticWatcher) Start(ctx context.Context) (<-chan *agentv1.Capabilit
 		waitForRunCancellation := func() {
 			<-ctx.Done()
 		}
+		// Synthetic items and cached schemas are immutable after construction.
+		// The aggregator only reads/marshals them, so sharing avoids a full CRD
+		// schema deep clone per agent and per emission without changing the wire.
 		send := func(item *agentv1.Capability) bool {
 			if w.productionClosed != nil {
 				select {
@@ -143,7 +153,7 @@ func (w *SyntheticWatcher) Start(ctx context.Context) (<-chan *agentv1.Capabilit
 				}
 			}
 			select {
-			case out <- proto.Clone(item).(*agentv1.Capability):
+			case out <- item:
 				return true
 			case <-ctx.Done():
 				return false
