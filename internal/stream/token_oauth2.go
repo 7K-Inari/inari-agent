@@ -2,7 +2,11 @@ package stream
 
 import (
 	"context"
+	"errors"
+	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -21,8 +25,11 @@ type OAuth2TokenSource struct {
 	ClientSecret string
 	Scopes       []string
 
-	mu sync.Mutex
-	ts oauth2.TokenSource
+	Metrics *Metrics
+
+	mu            sync.Mutex
+	ts            oauth2.TokenSource
+	refreshReason atomic.Value
 }
 
 // Token implements TokenSource.
@@ -60,12 +67,69 @@ func (s *OAuth2TokenSource) token(_ context.Context) (*oauth2.Token, error) {
 		// re-opened with the SAME cached token, live only seconds, and
 		// rotate again immediately — the double-rotation churn that makes
 		// access-info flap at every token cycle.
-		s.ts = oauth2.ReuseTokenSourceWithExpiry(nil, cfg.TokenSource(context.Background()), oauth2TokenReuseMargin)
+		base := cfg.TokenSource(context.Background())
+		s.ts = oauth2.ReuseTokenSourceWithExpiry(nil, &observedOAuthTokenSource{delegate: base, owner: s}, oauth2TokenReuseMargin)
 	}
 	ts := s.ts
 	s.mu.Unlock()
 
 	return ts.Token()
+}
+
+// SetRefreshReason marks the next actual network fetch as a planned rotation.
+func (s *OAuth2TokenSource) SetRefreshReason(reason string) {
+	if reason != "rotation" && reason != "expiry" {
+		reason = "other"
+	}
+	s.refreshReason.Store(reason)
+}
+
+func (s *OAuth2TokenSource) currentRefreshReason() string {
+	if reason, ok := s.refreshReason.Load().(string); ok {
+		return reason
+	}
+	return "expiry"
+}
+
+type observedOAuthTokenSource struct {
+	delegate oauth2.TokenSource
+	owner    *OAuth2TokenSource
+}
+
+func (s *observedOAuthTokenSource) Token() (*oauth2.Token, error) {
+	start := time.Now()
+	token, err := s.delegate.Token()
+	result, reason := "success", s.owner.currentRefreshReason()
+	if err != nil {
+		result, reason = "error", tokenFailureReason(err)
+	}
+	s.owner.Metrics.observeToken(time.Since(start), result, reason)
+	return token, err
+}
+
+func tokenFailureReason(err error) string {
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		status := 0
+		if retrieveErr.Response != nil {
+			status = retrieveErr.Response.StatusCode
+		}
+		if status == 401 || status == 403 || strings.Contains(string(retrieveErr.Body), "invalid_grant") {
+			return "revoked"
+		}
+		if status == 429 || status >= 500 {
+			return "unavailable"
+		}
+		return "other"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "unavailable"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return "unavailable"
+	}
+	return "other"
 }
 
 var _ TokenSource = (*OAuth2TokenSource)(nil)
