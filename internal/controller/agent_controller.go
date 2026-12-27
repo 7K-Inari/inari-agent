@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -76,6 +78,8 @@ type AgentReconciler struct {
 	// GitOps, when set, registers the real M2 command handlers on the
 	// dispatcher and runs the status streamer (plan §5.3 phases 4-5).
 	GitOps *GitOpsConfig
+	// Metrics is nil only in protocol-only tests and multi-identity simulators.
+	Metrics *Metrics
 
 	tokenMu        sync.Mutex
 	tokenForgotten atomic.Bool
@@ -129,12 +133,14 @@ func (r *AgentReconciler) Start(ctx context.Context) error {
 
 	watchers := r.NewWatchers(r.Kube, r.Dynamic, r.Meta)
 	aggregator := capability.NewAggregator(creds.TenantID, creds.ClusterID, nil, watchers)
+	aggregator.Metrics = r.Metrics.capabilityMetrics()
+	aggregator.SyncMetrics = r.Metrics.streamMetrics()
 	client := r.NewStreamClient(creds, clientSecret, aggregator.Checksum)
 	aggregator.Client = client
 
 	handler := r.Handler
 	if handler == nil {
-		handler = command.NewDispatcher()
+		handler = command.NewDispatcher(r.Metrics.commandMetrics())
 	}
 
 	var streamer *status.Streamer
@@ -150,6 +156,7 @@ func (r *AgentReconciler) Start(ctx context.Context) error {
 			return fmt.Errorf("agent lifecycle: gitops setup: %w", err)
 		}
 		streamer = r.GitOps.streamer(r.Log, r.Dynamic, client)
+		streamer.Metrics = r.Metrics.statusMetrics()
 		scanner = r.GitOps.addonScanner(r.Meta, client)
 		verificationWatcher = r.GitOps.verificationWatcher(r.Log, r.Dynamic, client)
 	}
@@ -355,7 +362,14 @@ func (r *AgentReconciler) dispatch(
 ) {
 	switch agentv1.EventTypeFromString(ev.Type) {
 	case agentv1.EventType_EVENT_TYPE_RESYNC_REQUEST:
-		if err := aggregator.ReplayFullState(ctx); err != nil {
+		started := time.Now()
+		if strings.HasPrefix(ev.EventId, "resync-required-") && ev.Time != nil {
+			candidate := ev.Time.AsTime()
+			if !candidate.After(started) {
+				started = candidate
+			}
+		}
+		if err := aggregator.ReplayFullStateSince(ctx, started); err != nil {
 			r.Log.Error(err, "resync replay failed")
 		}
 	case agentv1.EventType_EVENT_TYPE_APPLY_BUNDLE,
@@ -414,8 +428,12 @@ func (r *AgentReconciler) sendAck(
 	ack *agentv1.CommandAck,
 	ackType agentv1.EventType,
 ) {
+	start := time.Now()
+	var metricErr error
+	defer func() { r.Metrics.commandMetrics().ObserveAck(time.Since(start), ackType, metricErr) }()
 	payload, err := anypb.New(ack)
 	if err != nil {
+		metricErr = err
 		r.Log.Error(err, "marshal command ack")
 		return
 	}
@@ -425,6 +443,7 @@ func (r *AgentReconciler) sendAck(
 		Payload: payload,
 		Time:    timestamppb.Now(),
 	}); err != nil {
+		metricErr = err
 		r.Log.Error(err, "send command ack", "commandId", id)
 	}
 }

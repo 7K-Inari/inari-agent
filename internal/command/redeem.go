@@ -12,6 +12,7 @@ import (
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/7K-Inari/inari-api/gen/go/inari/agent/v1/agentv1connect"
 
+	"github.com/7K-Inari/inari-agent/internal/registration"
 	"github.com/7K-Inari/inari-agent/internal/stream"
 )
 
@@ -70,13 +71,18 @@ type UserCredentialRedeemer interface {
 // agent's cluster-identity OIDC JWT — the same token source and gateway
 // address as the event stream.
 type ConnectRedeemer struct {
-	client agentv1connect.AgentCredentialsServiceClient
+	client  agentv1connect.AgentCredentialsServiceClient
+	metrics *registration.Metrics
 }
 
 // NewConnectRedeemer builds a redeemer for the given control-plane base URL.
 // Token supplies the agent's short-lived cluster JWT per call; httpClient
 // may be nil (defaults to the stream's proxy-aware HTTP client).
-func NewConnectRedeemer(address string, token stream.TokenSource, httpClient connecthttp.HTTPClient) *ConnectRedeemer {
+func NewConnectRedeemer(address string, token stream.TokenSource, httpClient connecthttp.HTTPClient, recorders ...*registration.Metrics) *ConnectRedeemer {
+	var metrics *registration.Metrics
+	if len(recorders) > 0 {
+		metrics = recorders[0]
+	}
 	if httpClient == nil {
 		httpClient = stream.DefaultHTTPClient(address)
 	}
@@ -95,17 +101,22 @@ func NewConnectRedeemer(address string, token stream.TokenSource, httpClient con
 		}
 	}
 	return &ConnectRedeemer{
-		client: agentv1connect.NewAgentCredentialsServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, address, connecthttp.WithReadMaxBytes(0)), auth)),
+		client:  agentv1connect.NewAgentCredentialsServiceClient(connect.NewClient(connecthttp.NewTransport(httpClient, address, connecthttp.WithReadMaxBytes(0)), auth)),
+		metrics: metrics,
 	}
 }
 
 // Redeem implements UserCredentialRedeemer. Exactly one RPC per call: no
 // retry loop, so a revoked credential can never be masked by re-redemption.
 func (r *ConnectRedeemer) Redeem(ctx context.Context, ref string) (string, time.Time, error) {
+	start := time.Now()
+	var metricErr error
+	defer func() { r.metrics.Observe("redeem", time.Since(start), metricErr) }()
 	resp, err := r.client.RedeemUserCredential(ctx, &agentv1.RedeemUserCredentialRequest{
 		CredentialRef: ref,
 	})
 	if err != nil {
+		metricErr = err
 		return "", time.Time{}, classifyRedeemError(err)
 	}
 	var exp time.Time

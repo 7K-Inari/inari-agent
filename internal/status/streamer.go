@@ -44,9 +44,10 @@ type Sender interface {
 // Emissions are deduped by content; Run emits a full snapshot on start so
 // reconnects resync without control-plane polling.
 type Streamer struct {
-	Log    logr.Logger
-	Dyn    dynamic.Interface
-	Sender Sender
+	Log     logr.Logger
+	Dyn     dynamic.Interface
+	Sender  Sender
+	Metrics *Metrics
 	// Namespace scopes the Application watch (ArgoCD install namespace).
 	Namespace string
 	// InstanceGVRs are KRO instance GVRs to watch (cluster- or
@@ -209,6 +210,7 @@ type qualifiedInformer struct {
 func (s *Streamer) emit(ctx context.Context, obj any, qualify bool) {
 	u, ok := obj.(*unstructured.Unstructured)
 	if !ok {
+		s.Metrics.Observe("status", "unmatched")
 		return
 	}
 	upd, key := s.mapFor(u, qualify)
@@ -216,13 +218,16 @@ func (s *Streamer) emit(ctx context.Context, obj any, qualify bool) {
 	s.mu.Lock()
 	if s.lastSum[key] == sum {
 		s.mu.Unlock()
+		s.Metrics.Observe("status", "unchanged")
 		return
 	}
 	s.mu.Unlock()
 
 	if err := s.send(ctx, key, upd); err != nil {
+		s.Metrics.Observe("status", "error")
 		return
 	}
+	s.Metrics.Observe("status", "changed")
 	s.mu.Lock()
 	s.lastSum[key] = sum
 	s.mu.Unlock()
@@ -236,6 +241,7 @@ func (s *Streamer) emitDelete(ctx context.Context, obj any, qualify bool) {
 	}
 	u, ok := obj.(*unstructured.Unstructured)
 	if !ok {
+		s.Metrics.Observe("status", "unmatched")
 		return
 	}
 	kind := u.GetKind()
@@ -258,7 +264,11 @@ func (s *Streamer) emitDelete(ctx context.Context, obj any, qualify bool) {
 	s.mu.Lock()
 	delete(s.lastSum, key)
 	s.mu.Unlock()
-	_ = s.send(ctx, key, upd)
+	if err := s.send(ctx, key, upd); err != nil {
+		s.Metrics.Observe("status", "error")
+		return
+	}
+	s.Metrics.Observe("status", "changed")
 }
 
 // send marshals and sends one StatusUpdate, logging failures.

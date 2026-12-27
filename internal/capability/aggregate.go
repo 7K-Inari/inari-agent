@@ -54,10 +54,12 @@ func splitByByteBudget(caps []*agentv1.Capability, maxBytes int) [][]*agentv1.Ca
 // streams capability-update events upstream (plan §5.3 step "Discover",
 // §5.2 checksum resync).
 type Aggregator struct {
-	TenantID  string
-	ClusterID string
-	Client    stream.Client
-	Watchers  []Watcher
+	TenantID    string
+	ClusterID   string
+	Client      stream.Client
+	Watchers    []Watcher
+	Metrics     *Metrics
+	SyncMetrics *stream.Metrics
 
 	// BatchWindow coalesces watcher bursts into one CapabilityUpdate
 	// (default 100ms); MaxBatch caps batch size (default 64). On CRD-heavy
@@ -151,6 +153,9 @@ func (a *Aggregator) Run(ctx context.Context) error {
 			// Coalesce the burst: keep draining for a short window so one
 			// CapabilityUpdate (one proto marshal + one checksum) covers many
 			// watcher events instead of one per event (issue #28).
+			// Coalesce the burst: batching/coalescing remains inside the
+			// agent-observed incremental sync boundary.
+			syncStarted := time.Now()
 			batch := []*agentv1.Capability{cap}
 			a.apply(cap)
 			timer := time.NewTimer(batchWindow)
@@ -171,7 +176,7 @@ func (a *Aggregator) Run(ctx context.Context) error {
 				}
 			}
 			timer.Stop()
-			if err := a.send(ctx, batch, false); err != nil {
+			if err := a.send(ctx, batch, false, syncStarted); err != nil {
 				return err
 			}
 		}
@@ -217,6 +222,12 @@ func (a *Aggregator) apply(cap *agentv1.Capability) {
 // only on the terminal chunk, so an abandoned replay never deletes live
 // capabilities.
 func (a *Aggregator) ReplayFullState(ctx context.Context) error {
+	return a.ReplayFullStateSince(ctx, time.Now())
+}
+
+// ReplayFullStateSince measures one resync through its terminal empty chunk.
+func (a *Aggregator) ReplayFullStateSince(ctx context.Context, started time.Time) (err error) {
+	defer func() { a.SyncMetrics.ObserveSync("resync", started, err) }()
 	a.mu.Lock()
 	caps := make([]*agentv1.Capability, 0, len(a.snapshot))
 	for _, c := range a.snapshot {
@@ -232,10 +243,19 @@ func (a *Aggregator) ReplayFullState(ctx context.Context) error {
 	return a.sendChunk(ctx, nil, true, checksum)
 }
 
-func (a *Aggregator) send(ctx context.Context, caps []*agentv1.Capability, fullSync bool) error {
+func (a *Aggregator) send(ctx context.Context, caps []*agentv1.Capability, fullSync bool, starts ...time.Time) (err error) {
 	if a.Client == nil || len(caps) == 0 && !fullSync {
 		return nil
 	}
+	started := time.Now()
+	if len(starts) > 0 {
+		started = starts[0]
+	}
+	kind := "incremental"
+	if fullSync {
+		kind = "full"
+	}
+	defer func() { a.SyncMetrics.ObserveSync(kind, started, err) }()
 	checksum := a.Checksum()
 	for _, chunk := range splitByByteBudget(caps, a.MaxBatchBytes) {
 		if err := a.sendChunk(ctx, chunk, fullSync, checksum); err != nil {
@@ -258,17 +278,18 @@ func (a *Aggregator) sendChunk(ctx context.Context, caps []*agentv1.Capability, 
 	if fullSync {
 		syncKind = "full"
 	}
-	capabilityUpdatesTotal.WithLabelValues(syncKind).Inc()
-	capabilityUpdateBatchSize.Observe(float64(len(caps)))
 	chunkBytes := 0
 	for _, c := range caps {
 		chunkBytes += proto.Size(c)
 	}
-	capabilityUpdateChunkBytes.Observe(float64(chunkBytes))
-	return a.Client.Send(ctx, &agentv1.Event{
+	if err := a.Client.Send(ctx, &agentv1.Event{
 		EventId:    fmt.Sprintf("cap-%s-%d", a.ClusterID, timestamppb.Now().AsTime().UnixNano()),
 		ResourceId: a.ClusterID,
 		Type:       agentv1.EventTypeString(agentv1.EventType_EVENT_TYPE_CAPABILITY_UPDATE),
 		Payload:    payload,
-	})
+	}); err != nil {
+		return err
+	}
+	a.Metrics.observeChunk(syncKind, len(caps), chunkBytes)
+	return nil
 }

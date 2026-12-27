@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/7K-Inari/inari-api/gen/go/inari/agent/v1/agentv1connect"
@@ -35,6 +36,7 @@ import (
 	"github.com/7K-Inari/inari-agent/internal/registration"
 	"github.com/7K-Inari/inari-agent/internal/status"
 	"github.com/7K-Inari/inari-agent/internal/stream"
+	"github.com/7K-Inari/inari-agent/internal/telemetry"
 )
 
 var (
@@ -124,6 +126,12 @@ func main() {
 // upstream connection) until a control plane is configured.
 func buildLifecycle(restConfig *rest.Config, mgr manager.Manager) (*controller.AgentReconciler, error) {
 	r := controller.NewAgentReconciler(mgr)
+	resource, err := telemetry.ResourceFromEnv("inari-agent", version)
+	if err != nil {
+		return nil, err
+	}
+	agentMetrics := controller.NewMetrics(resource.Wrap(controllermetrics.Registry))
+	r.Metrics = agentMetrics
 
 	token := os.Getenv("INARI_REGISTRATION_TOKEN")
 	controlPlane := os.Getenv("INARI_CONTROL_PLANE")
@@ -155,6 +163,7 @@ func buildLifecycle(restConfig *rest.Config, mgr manager.Manager) (*controller.A
 	r.SecretReader = &registration.KubeSecretReader{Client: kubeClient}
 	r.Registrar = &registration.ConnectRegistrar{
 		Client:            agentv1connect.NewRegistrationServiceClient(connect.NewClient(connecthttp.NewTransport(stream.DefaultHTTPClient(controlPlane), controlPlane, connecthttp.WithReadMaxBytes(0)))),
+		Metrics:           agentMetrics.Registration,
 		AgentVersion:      version,
 		TenantID:          os.Getenv("INARI_TENANT_ID"),
 		ControlPlane:      controlPlane,
@@ -186,10 +195,12 @@ func buildLifecycle(restConfig *rest.Config, mgr manager.Manager) (*controller.A
 				TokenURL:     creds.TokenURL,
 				ClientID:     creds.ClientID,
 				ClientSecret: clientSecret,
+				Metrics:      agentMetrics.Stream,
 			},
 			version,
 			creds.TenantID,
 			checksum,
+			agentMetrics.Stream,
 		)
 		// Optional override of the receive dead-man switch (default 2m).
 		if v := os.Getenv("INARI_STREAM_RECEIVE_TIMEOUT"); v != "" {
@@ -209,8 +220,10 @@ func buildLifecycle(restConfig *rest.Config, mgr manager.Manager) (*controller.A
 				TokenURL:     creds.TokenURL,
 				ClientID:     creds.ClientID,
 				ClientSecret: clientSecret,
+				Metrics:      agentMetrics.Stream,
 			},
 			nil,
+			agentMetrics.Registration,
 		)
 	}
 	gitOps, err := buildGitOps(context.Background(), kubeClient, dynClient)

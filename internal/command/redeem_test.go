@@ -11,7 +11,10 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/7K-Inari/inari-agent/internal/registration"
 
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/7K-Inari/inari-api/gen/go/inari/agent/v1/agentv1connect"
@@ -44,6 +47,33 @@ func redeemServer(t *testing.T, fn func(context.Context, *agentv1.RedeemUserCred
 
 func newTestRedeemer(srv *httptest.Server) *ConnectRedeemer {
 	return NewConnectRedeemer(srv.URL, staticTokenSource{"agent-jwt"}, srv.Client())
+}
+
+func TestRedeemRegistrationMetricUsesOriginalReasonExactlyOnce(t *testing.T) {
+	srv, _ := redeemServer(t, func(context.Context, *agentv1.RedeemUserCredentialRequest) (*agentv1.RedeemUserCredentialResponse, error) {
+		return nil, connect.NewError(connect.CodeNotFound, "raw credential ref")
+	})
+	registry := prometheus.NewRegistry()
+	metrics := registration.NewMetrics(prometheus.Registerer(registry))
+	redeemer := NewConnectRedeemer(srv.URL, staticTokenSource{"raw-agent-jwt"}, srv.Client(), metrics)
+	if _, _, err := redeemer.Redeem(context.Background(), "raw-credential-ref"); err == nil {
+		t.Fatal("expected redemption failure")
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "inari_agent_registration_events_total" {
+			continue
+		}
+		metric := commandMetricWithLabels(family, map[string]string{"operation": "redeem", "result": "error", "reason": "not_found"})
+		if metric == nil || metric.Counter.GetValue() != 1 || len(family.Metric) != 1 {
+			t.Fatalf("redeem events = %v, want one bounded not_found outcome", family)
+		}
+		return
+	}
+	t.Fatal("registration events family is missing")
 }
 
 func TestRedeemSuccess(t *testing.T) {
