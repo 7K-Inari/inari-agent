@@ -37,8 +37,9 @@ type Handler struct {
 	// Send enqueues a message toward kubeproxy. The stream client installs
 	// it per session; between sessions Send drops messages (connections are
 	// reset on disconnect anyway).
-	Send   func(msg *tunnelv2.TunnelMessage)
-	Logger *slog.Logger
+	Send    func(msg *tunnelv2.TunnelMessage)
+	Logger  *slog.Logger
+	metrics *Metrics
 
 	FrameSize       int
 	MaxConnBytes    int64
@@ -49,16 +50,56 @@ type Handler struct {
 }
 
 type connState struct {
-	id     string
-	cancel context.CancelFunc
-	in     chan *tunnelv2.TunnelFrame
-	done   chan struct{}
-	bytes  atomic.Int64
+	id      string
+	cancel  context.CancelFunc
+	in      chan *tunnelv2.TunnelFrame
+	done    chan struct{}
+	bytes   atomic.Int64
+	created time.Time
+	opened  bool
+
+	reasonMu    sync.Mutex
+	closeReason string
+}
+
+func (c *connState) setCloseReason(reason string) {
+	c.reasonMu.Lock()
+	defer c.reasonMu.Unlock()
+	if c.closeReason != "" {
+		return
+	}
+	switch reason {
+	case "max-lifetime-exceeded", "max_lifetime":
+		c.closeReason = "max_lifetime"
+	case "byte-cap-exceeded", "byte_cap_exceeded":
+		c.closeReason = "byte_cap_exceeded"
+	case "stream-ended", "shutdown":
+		c.closeReason = "shutdown"
+	case "read-error", "recv_error":
+		c.closeReason = "recv_error"
+	case "write-error", "send_error":
+		c.closeReason = "send_error"
+	default:
+		c.closeReason = "other"
+	}
+}
+
+func (c *connState) terminalCloseReason() string {
+	c.reasonMu.Lock()
+	defer c.reasonMu.Unlock()
+	if c.closeReason == "" {
+		return "other"
+	}
+	return c.closeReason
 }
 
 // NewHandler builds a Handler around the given relay.
-func NewHandler(relay Doer) *Handler {
-	return &Handler{Relay: relay, conns: map[string]*connState{}}
+func NewHandler(relay Doer, recorders ...*Metrics) *Handler {
+	var metrics *Metrics
+	if len(recorders) > 0 {
+		metrics = recorders[0]
+	}
+	return &Handler{Relay: relay, conns: map[string]*connState{}, metrics: metrics}
 }
 
 // Handle dispatches one inbound TunnelMessage from kubeproxy.
@@ -86,6 +127,7 @@ func (h *Handler) ResetAll(reason string) {
 	}
 	h.mu.Unlock()
 	for _, cs := range conns {
+		cs.setCloseReason(reason)
 		cs.cancel()
 		<-cs.done
 	}
@@ -103,6 +145,7 @@ func (h *Handler) ActiveConns() int {
 
 func (h *Handler) openConn(id string, open *tunnelv2.TunnelOpen) {
 	if id == "" || open == nil {
+		h.metrics.observeError("other")
 		return
 	}
 	lifetime := h.MaxConnLifetime
@@ -111,20 +154,24 @@ func (h *Handler) openConn(id string, open *tunnelv2.TunnelOpen) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lifetime)
 	cs := &connState{
-		id:     id,
-		cancel: cancel,
-		in:     make(chan *tunnelv2.TunnelFrame, 64),
-		done:   make(chan struct{}),
+		id:      id,
+		cancel:  cancel,
+		in:      make(chan *tunnelv2.TunnelFrame, 64),
+		done:    make(chan struct{}),
+		created: time.Now(),
 	}
 	h.mu.Lock()
 	if _, exists := h.conns[id]; exists {
 		h.mu.Unlock()
 		cancel()
+		h.metrics.observeError("other")
 		h.logger().Warn("duplicate tunnel open for connection id, ignoring", "connID", id)
 		return
 	}
 	h.conns[id] = cs
+	active := len(h.conns)
 	h.mu.Unlock()
+	h.metrics.setActiveConnections(active)
 	go h.runConn(ctx, cs, open)
 }
 
@@ -133,6 +180,7 @@ func (h *Handler) deliverFrame(id string, f *tunnelv2.TunnelFrame) {
 	cs := h.conns[id]
 	h.mu.Unlock()
 	if cs == nil || f == nil {
+		h.metrics.observeError("no_tunnel")
 		return
 	}
 	select {
@@ -146,6 +194,7 @@ func (h *Handler) deliverFrame(id string, f *tunnelv2.TunnelFrame) {
 		h.send(cs, &tunnelv2.TunnelMessage{ConnectionId: id, Payload: &tunnelv2.TunnelMessage_Close{
 			Close: &tunnelv2.TunnelClose{Reason: "inbound-overflow"},
 		}})
+		cs.setCloseReason("send_error")
 		cs.cancel()
 	}
 }
@@ -155,9 +204,11 @@ func (h *Handler) closeFromHub(id, reason string) {
 	cs := h.conns[id]
 	h.mu.Unlock()
 	if cs == nil {
+		h.metrics.observeError("no_tunnel")
 		return
 	}
 	h.logger().Debug("tunnel connection closed by hub", "connID", id, "reason", reason)
+	cs.setCloseReason(reason)
 	cs.cancel()
 	// runConn unregisters; no Close echoed back to the hub.
 }
@@ -165,15 +216,24 @@ func (h *Handler) closeFromHub(id, reason string) {
 // unregister removes cs from the registry and closes done.
 func (h *Handler) unregister(cs *connState) {
 	h.mu.Lock()
-	delete(h.conns, cs.id)
+	if h.conns[cs.id] == cs {
+		delete(h.conns, cs.id)
+	}
+	active := len(h.conns)
 	h.mu.Unlock()
+	h.metrics.setActiveConnections(active)
 	close(cs.done)
 }
 
 // runConn owns one proxied connection: request body pump → relay →
 // OpenResult → body→frame pump → terminal Close.
 func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.TunnelOpen) {
-	defer h.unregister(cs)
+	defer func() {
+		h.unregister(cs)
+		if cs.opened {
+			h.metrics.observeClose(time.Since(cs.created), cs.terminalCloseReason())
+		}
+	}()
 	defer cs.cancel()
 
 	pr, pw := io.Pipe()
@@ -197,6 +257,7 @@ func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.Tun
 
 	res, err := h.Relay.Do(ctx, open, reqBody)
 	if err != nil {
+		h.metrics.observeOpen(time.Since(cs.created), tunnelOpenFailureReason(ctx), err)
 		h.logger().Warn("tunnel relay open failed", "connID", cs.id, "error", err)
 		h.send(cs, &tunnelv2.TunnelMessage{ConnectionId: cs.id, Payload: &tunnelv2.TunnelMessage_OpenResult{
 			OpenResult: &tunnelv2.TunnelOpenResult{Error: err.Error()},
@@ -206,6 +267,8 @@ func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.Tun
 		}})
 		return
 	}
+	cs.opened = true
+	h.metrics.observeOpen(time.Since(cs.created), "none", nil)
 	defer func() { _ = res.Body.Close() }()
 	// Unblock a socket read on the upgraded/raw body when the connection
 	// is torn down (hub close, byte cap, lifetime, stream reset): ctx
@@ -228,10 +291,21 @@ func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.Tun
 
 	// Outbound pump: response body / upgraded socket → frames.
 	if reason := h.outboundPump(ctx, cs, res.Body); reason != "" {
+		cs.setCloseReason(reason)
 		h.send(cs, &tunnelv2.TunnelMessage{ConnectionId: cs.id, Payload: &tunnelv2.TunnelMessage_Close{
 			Close: &tunnelv2.TunnelClose{Reason: reason},
 		}})
 	}
+}
+
+func tunnelOpenFailureReason(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "max_lifetime"
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "shutdown"
+	}
+	return "other"
 }
 
 // inboundPump writes inbound frame data into the current target (request
@@ -252,7 +326,11 @@ func (h *Handler) inboundPump(ctx context.Context, cs *connState, w *connWriter)
 					w.closePipe()
 					return
 				}
-				if _, err := w.Write(f.GetData()); err != nil {
+				n, err := w.Write(f.GetData())
+				if n > 0 {
+					h.metrics.observeBytes("downstream", n)
+				}
+				if err != nil {
 					h.logger().Debug("inbound pump write failed", "connID", cs.id, "error", err)
 					return
 				}
@@ -320,6 +398,7 @@ func (h *Handler) chargeBytes(cs *connState, n int64) bool {
 	h.send(cs, &tunnelv2.TunnelMessage{ConnectionId: cs.id, Payload: &tunnelv2.TunnelMessage_Close{
 		Close: &tunnelv2.TunnelClose{Reason: "byte-cap-exceeded"},
 	}})
+	cs.setCloseReason("byte_cap_exceeded")
 	cs.cancel()
 	return false
 }

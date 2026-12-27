@@ -21,6 +21,7 @@
 //	INARI_TUNNEL_MAX_CONN_BYTES   per-connection byte cap (default 1GiB)
 //	INARI_TUNNEL_MAX_CONN_LIFETIME per-connection cap (default 60m, matches hub reaper)
 //	INARI_TUNNEL_HEALTH_ADDR      probe listener (default :8082)
+//	INARI_TUNNEL_METRICS_ADDR     tenant-local metrics listener (default :8083)
 package main
 
 import (
@@ -39,7 +40,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/7K-Inari/inari-agent/internal/stream"
+	"github.com/7K-Inari/inari-agent/internal/telemetry"
 	"github.com/7K-Inari/inari-agent/internal/tunnelagent"
 )
 
@@ -62,6 +67,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	resource, err := telemetry.ResourceFromEnv("inari-tunnel-agent", version)
+	if err != nil {
+		return err
+	}
+	registry, custom := telemetry.NewRegistry(resource)
+	metrics := tunnelagent.NewMetrics(custom)
 
 	saToken, err := newFileTokenSource(cfg.saTokenFile)
 	if err != nil {
@@ -82,7 +93,7 @@ func run() error {
 		TokenFunc: saToken.Get,
 		TLSConfig: tlsConfig,
 	}
-	handler := tunnelagent.NewHandler(relay)
+	handler := tunnelagent.NewHandler(relay, metrics)
 	handler.MaxConnBytes = cfg.maxConnBytes
 	handler.MaxConnLifetime = cfg.maxConnLifetime
 
@@ -90,7 +101,7 @@ func run() error {
 		TokenURL:     tokenURL,
 		ClientID:     cfg.clientID,
 		ClientSecret: cfg.clientSecret,
-	}, handler)
+	}, handler, metrics)
 	client.PingInterval = cfg.pingInterval
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -98,6 +109,8 @@ func run() error {
 
 	healthErr := make(chan error, 1)
 	go func() { healthErr <- serveHealth(ctx, cfg.healthAddr, client) }()
+	metricsErr := make(chan error, 1)
+	go func() { metricsErr <- serveMetrics(ctx, cfg.metricsAddr, registry) }()
 
 	slog.Info("starting inari-tunnel-agent",
 		"version", version,
@@ -105,15 +118,21 @@ func run() error {
 		"kubeproxy", cfg.kubeproxyURL,
 		"apiserver", cfg.apiserverURL,
 		"clientID", cfg.clientID)
-	// Supervise both loops: a dead health listener (e.g. port conflict)
-	// must crash the process, not leave it running probeless.
+	// Supervise all loops: a dead health or metrics listener must crash the
+	// process rather than leave it running without its operational contract.
 	runDone := make(chan error, 1)
 	go func() { runDone <- client.Run(ctx) }()
 	select {
 	case err := <-healthErr:
 		return err
+	case err := <-metricsErr:
+		return err
 	case runErr := <-runDone:
+		stop()
 		if err := <-healthErr; err != nil {
+			return err
+		}
+		if err := <-metricsErr; err != nil {
 			return err
 		}
 		return runErr
@@ -134,6 +153,7 @@ type config struct {
 	maxConnBytes    int64
 	maxConnLifetime time.Duration
 	healthAddr      string
+	metricsAddr     string
 }
 
 func configFromEnv() (*config, error) {
@@ -147,6 +167,7 @@ func configFromEnv() (*config, error) {
 		saTokenFile:  envOr("INARI_SA_TOKEN_FILE", defaultSAPathPrefix+"/token"),
 		saCAFile:     envOr("INARI_SA_CA_FILE", defaultSAPathPrefix+"/ca.crt"),
 		healthAddr:   envOr("INARI_TUNNEL_HEALTH_ADDR", ":8082"),
+		metricsAddr:  envOr("INARI_TUNNEL_METRICS_ADDR", ":8083"),
 	}
 	if cfg.kubeproxyURL == "" {
 		return nil, errors.New("INARI_KUBEPROXY_URL is required")
@@ -217,6 +238,34 @@ func serveHealth(ctx context.Context, addr string, client *tunnelagent.Client) e
 	}()
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("health listener: %w", err)
+	}
+	return nil
+}
+
+func metricsHTTPHandler(gatherer prometheus.Gatherer) http.Handler {
+	mux := http.NewServeMux()
+	metrics := promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		metrics.ServeHTTP(w, r)
+	})
+	return mux
+}
+
+func serveMetrics(ctx context.Context, addr string, gatherer prometheus.Gatherer) error {
+	srv := &http.Server{Addr: addr, Handler: metricsHTTPHandler(gatherer), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("metrics listener: %w", err)
 	}
 	return nil
 }

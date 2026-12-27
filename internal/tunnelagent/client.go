@@ -41,13 +41,18 @@ type Client struct {
 	Backoff      stream.Backoff
 	PingInterval time.Duration
 
-	Logger *slog.Logger
+	Logger  *slog.Logger
+	metrics *Metrics
 
 	connected atomic.Bool
 }
 
 // NewClient builds a production tunnel client.
-func NewClient(address string, token stream.TokenSource, handler *Handler) *Client {
+func NewClient(address string, token stream.TokenSource, handler *Handler, recorders ...*Metrics) *Client {
+	var metrics *Metrics
+	if len(recorders) > 0 {
+		metrics = recorders[0]
+	}
 	return &Client{
 		Address:      address,
 		HTTPClient:   stream.DefaultHTTPClient(address),
@@ -55,6 +60,7 @@ func NewClient(address string, token stream.TokenSource, handler *Handler) *Clie
 		Handler:      handler,
 		Backoff:      stream.DefaultBackoff,
 		PingInterval: 30 * time.Second,
+		metrics:      metrics,
 	}
 }
 
@@ -65,6 +71,8 @@ func (c *Client) Connected() bool { return c.connected.Load() }
 // until ctx is cancelled. Partitions are expected; sessions reset all
 // per-connection state on teardown (the hub drops its side too).
 func (c *Client) Run(ctx context.Context) error {
+	c.metrics.setSessionConnected(false)
+	defer c.metrics.setSessionConnected(false)
 	backoff := c.Backoff
 	if backoff.InitialInterval <= 0 {
 		backoff = stream.DefaultBackoff
@@ -77,6 +85,7 @@ func (c *Client) Run(ctx context.Context) error {
 		start := time.Now()
 		err := c.session(ctx)
 		c.connected.Store(false)
+		c.metrics.setSessionConnected(false)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -155,6 +164,9 @@ func (c *Client) session(ctx context.Context) error {
 					sendDone <- err
 					return
 				}
+				if frame := msg.GetFrame(); frame != nil {
+					c.metrics.observeBytes("upstream", len(frame.GetData()))
+				}
 			}
 		}
 	}()
@@ -196,6 +208,7 @@ func (c *Client) session(ctx context.Context) error {
 	}
 
 	c.connected.Store(true)
+	c.metrics.setSessionConnected(true)
 	c.logger().Debug("tunnel session established", "address", c.Address)
 
 	recvErr := make(chan error, 1)
