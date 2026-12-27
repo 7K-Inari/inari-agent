@@ -1,0 +1,74 @@
+suite: tenant-local metrics Services
+templates:
+  - service.yaml
+tests:
+  - it: renders no Service by default
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders ClusterIP-only agent and tunnel metrics Services when enabled
+    set:
+      monitoring:
+        service:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Service
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: inari-agent-metrics
+        documentIndex: 0
+      - equal:
+          path: spec.type
+          value: ClusterIP
+        documentIndex: 0
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: inari-agent
+        documentIndex: 0
+      - equal:
+          path: spec.ports
+          value:
+            - name: metrics
+              protocol: TCP
+              port: 8080
+              targetPort: metrics
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: inari-tunnel-agent-metrics
+        documentIndex: 1
+      - equal:
+          path: spec.type
+          value: ClusterIP
+        documentIndex: 1
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: inari-tunnel-agent
+        documentIndex: 1
+      - equal:
+          path: spec.ports
+          value:
+            - name: metrics
+              protocol: TCP
+              port: 8083
+              targetPort: metrics
+        documentIndex: 1
+  - it: omits the tunnel Service when the tunnel is disabled
+    set:
+      kubectlTunnel:
+        enabled: false
+      monitoring:
+        service:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: inari-agent-metrics

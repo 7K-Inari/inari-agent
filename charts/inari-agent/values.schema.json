@@ -10,6 +10,10 @@
     "namespaceCreate": {
       "type": "boolean"
     },
+    "deploymentEnvironment": {
+      "type": "string",
+      "enum": ["ci", "e2e", "development", "staging", "production"]
+    },
     "discovery": {
       "type": "object",
       "properties": {
@@ -145,6 +149,65 @@
       "required": ["create", "name", "key", "secretStore", "secretStoreKind", "remotePath"],
       "additionalProperties": false
     },
+    "monitoring": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" }
+          },
+          "required": ["enabled"],
+          "additionalProperties": false
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "interval": { "type": "string", "minLength": 1 },
+            "scrapeTimeout": { "type": "string", "minLength": 1 },
+            "labels": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "required": ["enabled", "interval", "scrapeTimeout", "labels"],
+          "additionalProperties": false
+        },
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "namespaceSelector": {
+              "type": "object",
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              },
+              "required": ["matchLabels"],
+              "additionalProperties": false
+            },
+            "podSelector": {
+              "type": "object",
+              "properties": {
+                "matchLabels": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                }
+              },
+              "required": ["matchLabels"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["enabled", "namespaceSelector", "podSelector"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["service", "serviceMonitor", "networkPolicy"],
+      "additionalProperties": false
+    },
     "extraEnv": {
       "type": "array",
       "items": {
@@ -236,6 +299,7 @@
   },
   "required": [
     "namespace",
+    "deploymentEnvironment",
     "image",
     "replicas",
     "leaderElection",
@@ -244,6 +308,7 @@
     "serviceAccount",
     "config",
     "oidcSecret",
+    "monitoring",
     "extraEnv",
     "kubectlTunnel"
   ],

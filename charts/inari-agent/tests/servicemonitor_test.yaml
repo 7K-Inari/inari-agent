@@ -1,0 +1,86 @@
+suite: tenant-local ServiceMonitors
+templates:
+  - servicemonitor.yaml
+  - service.yaml
+tests:
+  - it: renders no ServiceMonitor or Service by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: servicemonitor.yaml
+      - hasDocuments:
+          count: 0
+        template: service.yaml
+  - it: implies Services and scrapes only tenant-local metrics endpoints
+    set:
+      monitoring:
+        serviceMonitor:
+          enabled: true
+          interval: 30s
+          scrapeTimeout: 10s
+          labels:
+            monitoring: tenant
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: servicemonitor.yaml
+      - hasDocuments:
+          count: 2
+        template: service.yaml
+      - isKind:
+          of: ServiceMonitor
+        template: servicemonitor.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: inari-agent-metrics
+        template: servicemonitor.yaml
+        documentIndex: 0
+      - equal:
+          path: metadata.labels.monitoring
+          value: tenant
+        template: servicemonitor.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/component: metrics
+            metrics.inari.dev/service: inari-agent
+        template: servicemonitor.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.endpoints
+          value:
+            - port: metrics
+              path: /metrics
+              scheme: http
+              interval: 30s
+              scrapeTimeout: 10s
+        template: servicemonitor.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/component: metrics
+            metrics.inari.dev/service: inari-tunnel-agent
+        template: servicemonitor.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.endpoints[0].port
+          value: metrics
+        template: servicemonitor.yaml
+        documentIndex: 1
+  - it: omits the tunnel monitor when the tunnel is disabled
+    set:
+      kubectlTunnel:
+        enabled: false
+      monitoring:
+        serviceMonitor:
+          enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+        template: servicemonitor.yaml
+      - hasDocuments:
+          count: 1
+        template: service.yaml

@@ -41,6 +41,16 @@ jobs:
             echo 'production binary unexpectedly depends on test/load/agentfleet'
             exit 1
           fi
+      - name: Keep tenant telemetry local
+        run: |
+          if go list -deps ./cmd ./cmd/inari-tunnel-agent | grep -E 'go.opentelemetry.io|otlp|remote.?write|prometheus/push'; then
+            echo 'production binary unexpectedly contains a central telemetry exporter'
+            exit 1
+          fi
+          if grep -R -n -E 'OTEL_EXPORTER_OTLP|remote_write|remote-write|otelcol' cmd internal --include='*.go' --exclude='*_test.go'; then
+            echo 'production source unexpectedly contains central telemetry export configuration'
+            exit 1
+          fi
       - run: hack/check-footprint_test.sh
       - run: hack/check-release-workflow_test.sh
       - run: hack/release-recovery_test.sh

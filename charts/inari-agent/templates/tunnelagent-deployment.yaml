@@ -68,9 +68,19 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.kubectlTunnel.secret.name }}
                   key: {{ .Values.kubectlTunnel.secret.key }}
+            - name: INARI_AGENT_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: INARI_DEPLOYMENT_ENVIRONMENT
+              value: {{ .Values.deploymentEnvironment | quote }}
+            - name: INARI_TUNNEL_METRICS_ADDR
+              value: ":8083"
           ports:
             - name: health
               containerPort: 8082
+            - name: metrics
+              containerPort: 8083
           livenessProbe:
             httpGet:
               path: /healthz
