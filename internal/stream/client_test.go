@@ -239,6 +239,7 @@ func newTestClient(t *testing.T, gw *fakeGateway, opts ...func(*ConnectClient)) 
 	for _, o := range opts {
 		o(c)
 	}
+	c.Metrics.bindClient(c)
 	return c
 }
 

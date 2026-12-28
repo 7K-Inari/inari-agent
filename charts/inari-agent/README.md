@@ -54,6 +54,37 @@ Set `kubectlTunnel.enabled: false` to skip all tunnel resources. The
 pattern). `kubectlTunnel.kubeproxyURL`, `clusterID`, and
 `oidcIssuer`/`oidcTokenURL` configure the dial-out.
 
+## Tenant-local metrics
+
+The agent exposes Prometheus metrics on `:8080`; the tunnel exposes a dedicated
+metrics listener on `:8083` while health/readiness stays on `:8082`. The chart
+does **not** configure OTLP, remote write, a collector, or central tenant scrape.
+
+Optional ClusterIP-only Services and same-namespace ServiceMonitors are disabled
+by default. Enabling `monitoring.serviceMonitor.enabled=true` also renders their
+Services. `monitoring.service.enabled=true` renders only the Services.
+
+An optional ingress-only NetworkPolicy restricts metrics ports to an explicit
+tenant-local monitoring namespace and pod while preserving health and all
+outbound application traffic:
+
+```yaml
+monitoring:
+  serviceMonitor:
+    enabled: true
+  networkPolicy:
+    enabled: true
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    podSelector:
+      matchLabels:
+        app: prometheus
+```
+
+Both NetworkPolicy selectors must be non-empty. No health port is added to a
+Service or ServiceMonitor, and no monitoring CRD/controller is installed.
+
 ## Values
 
 See `values.yaml` for the commented key reference; `values.schema.json`

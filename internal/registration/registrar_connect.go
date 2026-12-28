@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/7K-Inari/inari-api/gen/go/inari/agent/v1/agentv1connect"
@@ -14,7 +15,8 @@ import (
 // lifecycle step 1). The client secret VALUE is never returned by the API;
 // the response carries only the ESO delivery reference.
 type ConnectRegistrar struct {
-	Client agentv1connect.RegistrationServiceClient
+	Client  agentv1connect.RegistrationServiceClient
+	Metrics *Metrics
 
 	// AgentVersion is reported to the control plane for compatibility
 	// tracking (plan §5.11 N/N−1 contract).
@@ -33,7 +35,9 @@ type ConnectRegistrar struct {
 // Register implements Registrar. The bootstrap token is sent exactly once
 // and never stored, logged, or written to the cluster; replay is rejected
 // server-side.
-func (r *ConnectRegistrar) Register(ctx context.Context, bootstrapToken string) (*Credentials, error) {
+func (r *ConnectRegistrar) Register(ctx context.Context, bootstrapToken string) (_ *Credentials, err error) {
+	start := time.Now()
+	defer func() { r.Metrics.Observe("register", time.Since(start), err) }()
 	if bootstrapToken == "" {
 		return nil, fmt.Errorf("registration: bootstrap token is empty")
 	}

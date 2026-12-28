@@ -1,0 +1,45 @@
+{{- if or .Values.monitoring.service.enabled .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: inari-agent-metrics
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: inari-agent
+    app.kubernetes.io/part-of: inari
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: metrics
+    metrics.inari.dev/service: inari-agent
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inari-agent
+  ports:
+    - name: metrics
+      protocol: TCP
+      port: 8080
+      targetPort: metrics
+{{- if .Values.kubectlTunnel.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inari-tunnel-agent-metrics
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: inari-tunnel-agent
+    app.kubernetes.io/part-of: inari
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: metrics
+    metrics.inari.dev/service: inari-tunnel-agent
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inari-tunnel-agent
+  ports:
+    - name: metrics
+      protocol: TCP
+      port: 8083
+      targetPort: metrics
+{{- end }}
+{{- end }}

@@ -1,0 +1,109 @@
+suite: tenant-local metrics NetworkPolicies
+templates:
+  - networkpolicy.yaml
+tests:
+  - it: renders no NetworkPolicy by default
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: scopes scrapes while preserving health and all egress
+    set:
+      monitoring:
+        networkPolicy:
+          enabled: true
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: inari-agent
+        documentIndex: 0
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+        documentIndex: 0
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8081
+        documentIndex: 0
+      - equal:
+          path: spec.ingress[1].from[0].namespaceSelector.matchLabels
+          value:
+            kubernetes.io/metadata.name: monitoring
+        documentIndex: 0
+      - equal:
+          path: spec.ingress[1].from[0].podSelector.matchLabels
+          value:
+            app: prometheus
+        documentIndex: 0
+      - equal:
+          path: spec.ingress[1].ports
+          value:
+            - protocol: TCP
+              port: 8080
+        documentIndex: 0
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: inari-tunnel-agent
+        documentIndex: 1
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+        documentIndex: 1
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8082
+        documentIndex: 1
+      - equal:
+          path: spec.ingress[1].ports
+          value:
+            - protocol: TCP
+              port: 8083
+        documentIndex: 1
+  - it: omits the tunnel policy when the tunnel is disabled
+    set:
+      kubectlTunnel:
+        enabled: false
+      monitoring:
+        networkPolicy:
+          enabled: true
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+    asserts:
+      - hasDocuments:
+          count: 1
+  - it: rejects empty monitoring selectors
+    set:
+      monitoring:
+        networkPolicy:
+          enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "monitoring.networkPolicy namespaceSelector and podSelector matchLabels must both be non-empty"
+  - it: rejects an empty pod selector
+    set:
+      monitoring:
+        networkPolicy:
+          enabled: true
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+    asserts:
+      - failedTemplate:
+          errorMessage: "monitoring.networkPolicy namespaceSelector and podSelector matchLabels must both be non-empty"

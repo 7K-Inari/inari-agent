@@ -86,6 +86,12 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            - name: INARI_AGENT_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: INARI_DEPLOYMENT_ENVIRONMENT
+              value: {{ .Values.deploymentEnvironment | quote }}
           ports:
             - name: health
               containerPort: 8081

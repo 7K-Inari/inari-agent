@@ -10,11 +10,15 @@ The 100-agent bulk mode represents **100 protocol identities, not 100 independen
 go test -count=1 ./test/load/agentfleet/...
 go test -race -count=1 ./test/load/agentfleet/...
 go test -count=1 ./test/load/agentfleet -run 'RealProtocol|StopProduction|AcceptedCommand|ConcurrentSendAndClose'
+go test -count=1 ./test/load/agentfleet -run TestCanonicalMetricsRealProtocolConsumption
+go test -run '^$' -bench 'Canonical|CRDHeavy' -benchmem ./internal/telemetry ./test/load/agentfleet
 go build ./test/load/agentfleet/cmd/agentfleet
 docker build -f test/load/agentfleet/Dockerfile -t agentfleet:dev .
 ```
 
-The protocol test uses an in-process OAuth2 endpoint and h2c EventStream server. It covers a real bearer token, handshake, forced resync with an empty terminal full-sync chunk, duplicate command delivery, duplicate ACKs, and exactly one visible effect.
+The protocol test uses an in-process OAuth2 endpoint and h2c EventStream server. It covers a real bearer token, handshake, forced resync with an empty terminal full-sync chunk, duplicate command delivery, duplicate ACKs, and exactly one visible effect. `TestCanonicalMetricsRealProtocolConsumption` additionally scrapes the isolated canonical registry from that real reconciler/OAuth2/Connect/dispatcher/aggregator path and rejects logical identity labels.
+
+The canonical/CRD-heavy benchmarks report observation and scrape allocations only. They are **not** pod CPU/RSS, live-fleet, or production-readiness evidence. Live CRD-heavy, 100-agent, and 200-agent rows require their existing run-specific disposable-target, capacity, candidate-lock, and cleanup approvals; otherwise they remain `NOT_RUN` with the missing prerequisite. Bulk simulator resource samples are simulator-pod diagnostics, never independent tenant-agent footprints.
 
 ## Bulk run
 

@@ -136,6 +136,51 @@ tests:
           path: kind
           value: ClusterRoleBinding
 
+  - it: keeps health on 8082 and exposes dedicated tenant-local metrics on 8083
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INARI_TUNNEL_METRICS_ADDR
+            value: ":8083"
+        documentSelector:
+          path: kind
+          value: Deployment
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INARI_AGENT_INSTANCE_ID
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.uid
+        documentSelector:
+          path: kind
+          value: Deployment
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: INARI_DEPLOYMENT_ENVIRONMENT
+            value: development
+        documentSelector:
+          path: kind
+          value: Deployment
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: health
+            containerPort: 8082
+        documentSelector:
+          path: kind
+          value: Deployment
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: metrics
+            containerPort: 8083
+        documentSelector:
+          path: kind
+          value: Deployment
+
   - it: keeps the thin-relay footprint budget
     asserts:
       - equal:

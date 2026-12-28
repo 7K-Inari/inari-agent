@@ -1,0 +1,64 @@
+{{- if .Values.monitoring.networkPolicy.enabled }}
+{{- if or (not .Values.monitoring.networkPolicy.namespaceSelector.matchLabels) (not .Values.monitoring.networkPolicy.podSelector.matchLabels) }}
+{{- fail "monitoring.networkPolicy namespaceSelector and podSelector matchLabels must both be non-empty" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inari-agent-metrics
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: inari-agent
+    app.kubernetes.io/part-of: inari
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: inari-agent
+  policyTypes:
+    - Ingress
+  ingress:
+    # Preserve existing kubelet health/readiness traffic.
+    - ports:
+        - protocol: TCP
+          port: 8081
+    # Only the explicit tenant-local monitoring consumer may scrape metrics.
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.networkPolicy.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.monitoring.networkPolicy.podSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- if .Values.kubectlTunnel.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inari-tunnel-agent-metrics
+  namespace: {{ .Values.namespace }}
+  labels:
+    app.kubernetes.io/name: inari-tunnel-agent
+    app.kubernetes.io/part-of: inari
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: inari-tunnel-agent
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8082
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.monitoring.networkPolicy.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.monitoring.networkPolicy.podSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 8083
+{{- end }}
+{{- end }}

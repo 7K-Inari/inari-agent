@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 )
@@ -36,14 +37,20 @@ type Dispatcher struct {
 	journal        Journal
 	handled        atomic.Int64
 	connected      atomic.Bool
+	metrics        *Metrics
 }
 
 // NewDispatcher returns a Dispatcher that starts in the connected state.
-func NewDispatcher() *Dispatcher {
+func NewDispatcher(recorders ...*Metrics) *Dispatcher {
+	var metrics *Metrics
+	if len(recorders) > 0 {
+		metrics = recorders[0]
+	}
 	d := &Dispatcher{
 		seen:           map[string]*agentv1.CommandAck{},
 		handlers:       map[agentv1.EventType]KindHandler{},
 		bridgeHandlers: map[string]KindHandler{},
+		metrics:        metrics,
 	}
 	d.connected.Store(true)
 	return d
@@ -83,7 +90,16 @@ func (d *Dispatcher) SetConnected(v bool) { d.connected.Store(v) }
 func (d *Dispatcher) HandledCount() int64 { return d.handled.Load() }
 
 // HandleEvent implements Handler.
-func (d *Dispatcher) HandleEvent(ctx context.Context, ev *agentv1.Event) (*agentv1.CommandAck, error) {
+func (d *Dispatcher) HandleEvent(ctx context.Context, ev *agentv1.Event) (ack *agentv1.CommandAck, err error) {
+	start := time.Now()
+	replayed := false
+	defer func() {
+		if replayed {
+			d.metrics.ObserveRedelivery(ack)
+			return
+		}
+		d.metrics.ObserveExecute(time.Since(start), ack, err)
+	}()
 	if ev == nil || ev.Payload == nil {
 		return nil, fmt.Errorf("command: empty event")
 	}
@@ -95,6 +111,7 @@ func (d *Dispatcher) HandleEvent(ctx context.Context, ev *agentv1.Event) (*agent
 	d.mu.Lock()
 	if ack, ok := d.seen[commandID]; ok {
 		d.mu.Unlock()
+		replayed = true
 		return ack, nil
 	}
 	d.mu.Unlock()
@@ -111,7 +128,6 @@ func (d *Dispatcher) HandleEvent(ctx context.Context, ev *agentv1.Event) (*agent
 	}
 	d.mu.Unlock()
 
-	var ack *agentv1.CommandAck
 	if !ok {
 		ack = &agentv1.CommandAck{
 			CommandId: commandID,

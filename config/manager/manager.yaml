@@ -37,6 +37,13 @@ spec:
             - secretRef:
                 name: inari-agent-config
                 optional: true
+          env:
+            - name: INARI_AGENT_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: INARI_DEPLOYMENT_ENVIRONMENT
+              value: development
           ports:
             - name: health
               containerPort: 8081

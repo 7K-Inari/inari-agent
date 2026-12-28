@@ -29,12 +29,16 @@ type fakeStreamClient struct {
 	mu     sync.Mutex
 	sent   []*agentv1.Event
 	events chan *agentv1.Event
+	err    error
 }
 
 func (f *fakeStreamClient) Run(context.Context) error { return nil }
 func (f *fakeStreamClient) Send(_ context.Context, ev *agentv1.Event) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
 	f.sent = append(f.sent, ev)
 	return nil
 }

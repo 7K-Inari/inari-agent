@@ -93,6 +93,9 @@ type ConnectClient struct {
 	// are expected). Defaults to slog.Default().
 	Logger *slog.Logger
 
+	// Metrics is nil in protocol-only tests and multi-identity simulators.
+	Metrics *Metrics
+
 	events chan *agentv1.Event
 	sendCh chan *agentv1.Event
 	seq    atomic.Int64
@@ -107,8 +110,12 @@ type ConnectClient struct {
 
 // NewConnectClient builds a production client with an HTTP/2 transport that
 // honours HTTPS_PROXY (HTTP/2 CONNECT) for egress-only environments.
-func NewConnectClient(address string, token TokenSource, agentVersion, tenantID string, checksum func() string) *ConnectClient {
-	return &ConnectClient{
+func NewConnectClient(address string, token TokenSource, agentVersion, tenantID string, checksum func() string, recorders ...*Metrics) *ConnectClient {
+	var metrics *Metrics
+	if len(recorders) > 0 {
+		metrics = recorders[0]
+	}
+	client := &ConnectClient{
 		Address:      address,
 		HTTPClient:   DefaultHTTPClient(address),
 		Token:        token,
@@ -116,9 +123,12 @@ func NewConnectClient(address string, token TokenSource, agentVersion, tenantID 
 		TenantID:     tenantID,
 		Checksum:     checksum,
 		Backoff:      DefaultBackoff,
-		events:       make(chan *agentv1.Event, 64),
-		sendCh:       make(chan *agentv1.Event, 256),
+		Metrics:      metrics,
+		events:       make(chan *agentv1.Event, eventsQueueCapacity),
+		sendCh:       make(chan *agentv1.Event, sendQueueCapacity),
 	}
+	metrics.bindClient(client)
+	return client
 }
 
 // DefaultHTTPClient returns an HTTP/2-capable client for the given gateway
@@ -177,9 +187,20 @@ func (c *ConnectClient) Send(ctx context.Context, event *agentv1.Event) error {
 	}
 	select {
 	case c.sendCh <- event:
-		streamSendQueueDepth.Set(float64(len(c.sendCh)))
+		return nil
+	default:
+	}
+	start := time.Now()
+	select {
+	case c.sendCh <- event:
+		c.Metrics.observeQueueBlocked("send", "completed", time.Since(start))
 		return nil
 	case <-ctx.Done():
+		result := "shutdown"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			result = "timeout"
+		}
+		c.Metrics.observeQueueBlocked("send", result, time.Since(start))
 		return ctx.Err()
 	}
 }
@@ -213,10 +234,10 @@ func (c *ConnectClient) lazyInit() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.events == nil {
-		c.events = make(chan *agentv1.Event, 64)
+		c.events = make(chan *agentv1.Event, eventsQueueCapacity)
 	}
 	if c.sendCh == nil {
-		c.sendCh = make(chan *agentv1.Event, 256)
+		c.sendCh = make(chan *agentv1.Event, sendQueueCapacity)
 	}
 }
 
@@ -224,22 +245,43 @@ func (c *ConnectClient) lazyInit() {
 // exponential backoff until ctx is cancelled.
 func (c *ConnectClient) Run(ctx context.Context) error {
 	c.lazyInit()
+	defer c.setConnected(false)
 	backoff := c.Backoff
 	if backoff.InitialInterval <= 0 {
 		backoff = DefaultBackoff
 	}
 	delay := backoff.InitialInterval
+	var reconnectStart time.Time
+	reconnectReason := "other"
+	finishReconnectOnShutdown := func() {
+		if !reconnectStart.IsZero() {
+			c.Metrics.observeReconnect(time.Since(reconnectStart), "error", "shutdown")
+			reconnectStart = time.Time{}
+		}
+	}
 	for {
 		if err := ctx.Err(); err != nil {
+			finishReconnectOnShutdown()
 			return nil
 		}
 		start := time.Now()
-		err := c.session(ctx)
+		establishedAt := time.Time{}
+		err := c.session(ctx, start, func(at time.Time) {
+			establishedAt = at
+			if !reconnectStart.IsZero() {
+				c.Metrics.observeReconnect(at.Sub(reconnectStart), "success", reconnectReason)
+				reconnectStart = time.Time{}
+			}
+		})
 		c.setConnected(false)
 		cause := sessionCause(err)
-		streamSessionsTotal.WithLabelValues(cause).Inc()
-		streamSessionDuration.Observe(time.Since(start).Seconds())
+		c.Metrics.observeSession(cause, time.Since(start))
+		if !establishedAt.IsZero() && ctx.Err() == nil {
+			reconnectStart = time.Now()
+			reconnectReason = cause
+		}
 		if ctx.Err() != nil {
+			finishReconnectOnShutdown()
 			return nil
 		}
 		if errors.Is(err, errTokenRotation) {
@@ -247,6 +289,9 @@ func (c *ConnectClient) Run(ctx context.Context) error {
 			// and don't ratchet the backoff, or the stream spends ever-longer
 			// stretches down between healthy sessions (issue #28 QA).
 			delay = backoff.InitialInterval
+			if reasoner, ok := c.Token.(interface{ SetRefreshReason(string) }); ok {
+				reasoner.SetRefreshReason("rotation")
+			}
 			if log := c.logger(); log != nil {
 				log.Info("rotating stream session before token expiry",
 					"sessionDuration", time.Since(start).Round(time.Second).String())
@@ -266,6 +311,7 @@ func (c *ConnectClient) Run(ctx context.Context) error {
 		wait := jitterDelay(delay)
 		select {
 		case <-ctx.Done():
+			finishReconnectOnShutdown()
 			return nil
 		case <-time.After(wait):
 		}
@@ -332,7 +378,13 @@ func nextDelay(current time.Duration, b Backoff) time.Duration {
 
 // session runs one connection lifetime: handshake → recv/send pumps until
 // the stream fails or the receive dead-man switch fires.
-func (c *ConnectClient) session(ctx context.Context) error {
+func (c *ConnectClient) session(ctx context.Context, startedAt time.Time, onEstablished func(time.Time)) (err error) {
+	established := false
+	defer func() {
+		if !established {
+			c.Metrics.observeEstablish(time.Since(startedAt), err)
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -400,7 +452,12 @@ func (c *ConnectClient) session(ctx context.Context) error {
 				"running", c.AgentVersion, "recommended", hsResp.DesiredAgentVersion)
 		}
 	}
+	established = true
 	c.setConnected(true)
+	c.Metrics.observeEstablish(time.Since(startedAt), nil)
+	if onEstablished != nil {
+		onEstablished(time.Now())
+	}
 
 	// Rotate the session shortly before the JWT expires: gateways that
 	// enforce exp on an open stream otherwise terminate it on the token
@@ -428,7 +485,7 @@ func (c *ConnectClient) session(ctx context.Context) error {
 		c.emit(ctx, &agentv1.Event{
 			EventId: "resync-required-" + hsResp.SessionId,
 			Type:    agentv1.EventTypeString(agentv1.EventType_EVENT_TYPE_RESYNC_REQUEST),
-			Time:    timestamppb.Now(),
+			Time:    timestamppb.New(startedAt),
 		})
 	}
 
@@ -474,7 +531,6 @@ func (c *ConnectClient) session(ctx context.Context) error {
 					}
 					select {
 					case c.sendCh <- ev:
-						streamSendQueueDepth.Set(float64(len(c.sendCh)))
 					default:
 					}
 				}
@@ -493,7 +549,6 @@ func (c *ConnectClient) session(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case ev := <-c.sendCh:
-				streamSendQueueDepth.Set(float64(len(c.sendCh)))
 				if err := bidi.Send(&agentv1.ConnectRequest{Event: ev}); err != nil {
 					return
 				}
@@ -535,8 +590,19 @@ func (c *ConnectClient) session(ctx context.Context) error {
 func (c *ConnectClient) emit(ctx context.Context, ev *agentv1.Event) {
 	select {
 	case c.events <- ev:
-		streamEventsQueueDepth.Set(float64(len(c.events)))
+		return
+	default:
+	}
+	start := time.Now()
+	select {
+	case c.events <- ev:
+		c.Metrics.observeQueueBlocked("events", "completed", time.Since(start))
 	case <-ctx.Done():
+		result := "shutdown"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			result = "timeout"
+		}
+		c.Metrics.observeQueueBlocked("events", result, time.Since(start))
 	}
 }
 

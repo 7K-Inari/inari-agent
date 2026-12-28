@@ -1,10 +1,15 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 func TestConfigFromEnvDefaults(t *testing.T) {
@@ -32,6 +37,9 @@ func TestConfigFromEnvDefaults(t *testing.T) {
 	if cfg.healthAddr != ":8082" {
 		t.Errorf("healthAddr = %q", cfg.healthAddr)
 	}
+	if cfg.metricsAddr != ":8083" {
+		t.Errorf("metricsAddr = %q", cfg.metricsAddr)
+	}
 }
 
 func TestConfigFromEnvRequired(t *testing.T) {
@@ -58,6 +66,30 @@ func TestConfigFromEnvSecretFile(t *testing.T) {
 	}
 	if cfg.clientSecret != "file-secret" {
 		t.Errorf("clientSecret = %q", cfg.clientSecret)
+	}
+}
+
+func TestMetricsHTTPHandlerIsDedicatedAndGETOnly(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	counter := prometheus.NewCounter(prometheus.CounterOpts{Name: "inari_tunnel_test_total", Help: "Test."})
+	registry.MustRegister(counter)
+	counter.Inc()
+	handler := metricsHTTPHandler(registry)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "inari_tunnel_test_total") {
+		t.Fatalf("GET /metrics = %d %s", recorder.Code, recorder.Body.String())
+	}
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	if recorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /metrics = %d, want 405", recorder.Code)
+	}
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("GET /healthz on metrics listener = %d, want 404", recorder.Code)
 	}
 }
 

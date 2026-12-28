@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"github.com/prometheus/client_golang/prometheus"
 
 	tunnelv2 "github.com/7K-Inari/inari-api/gen/go/inari/tunnel/v2"
 	"github.com/7K-Inari/inari-api/gen/go/inari/tunnel/v2/tunnelv2connect"
@@ -128,9 +129,9 @@ func newFakeKubeproxy() *fakeKubeproxy {
 	}
 }
 
-func newTestClient(addr string, relay *Relay, kp *fakeKubeproxy) *Client {
-	handler := NewHandler(relay)
-	c := NewClient(addr, staticToken{}, handler)
+func newTestClient(addr string, relay *Relay, kp *fakeKubeproxy, recorders ...*Metrics) *Client {
+	handler := NewHandler(relay, recorders...)
+	c := NewClient(addr, staticToken{}, handler, recorders...)
 	c.PingInterval = 20 * time.Millisecond
 	c.Backoff = stream.Backoff{InitialInterval: 10 * time.Millisecond, MaxInterval: 50 * time.Millisecond, Multiplier: 2}
 	return c
@@ -152,10 +153,13 @@ func TestTunnelEndToEnd(t *testing.T) {
 	addr, cleanup := newFakeKubeproxyServer(t, kp)
 	defer cleanup()
 
-	client := newTestClient(addr, &Relay{BaseURL: apiserver.URL, BearerToken: "sa-token-it"}, kp)
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	client := newTestClient(addr, &Relay{BaseURL: apiserver.URL, BearerToken: "sa-token-it"}, kp, metrics)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = client.Run(ctx) }()
+	runDone := make(chan error, 1)
+	go func() { runDone <- client.Run(ctx) }()
 
 	// The stream is authenticated with the client-credentials JWT.
 	select {
@@ -204,6 +208,25 @@ func TestTunnelEndToEnd(t *testing.T) {
 	}
 	if kp.pings.Load() == 0 {
 		t.Error("no TunnelPing received")
+	}
+	families := gatheredTunnelFamilies(t, registry)
+	if got := families["inari_tunnel_sessions_active"].Metric[0].Gauge.GetValue(); got != 1 {
+		t.Errorf("active tunnel session = %v, want 1", got)
+	}
+	bytesMetric := tunnelMetricWithLabels(families["inari_tunnel_relayed_bytes_total"], map[string]string{"direction": "upstream"})
+	if bytesMetric == nil || bytesMetric.Counter.GetValue() != float64(len(frame.GetFrame().GetData())) {
+		t.Errorf("upstream wire bytes = %v, want %d", bytesMetric, len(frame.GetFrame().GetData()))
+	}
+	if metric := tunnelMetricWithLabels(families["inari_tunnel_connection_duration_seconds"], map[string]string{"close_reason": "other"}); metric == nil || metric.Histogram.GetSampleCount() != 1 {
+		t.Errorf("normal relay lifetime = %v, want one", metric)
+	}
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatal(err)
+	}
+	families = gatheredTunnelFamilies(t, registry)
+	if got := families["inari_tunnel_sessions_active"].Metric[0].Gauge.GetValue(); got != 0 {
+		t.Errorf("active tunnel session after shutdown = %v, want 0", got)
 	}
 }
 

@@ -1,4 +1,6 @@
 namespace: inari-system
+# Canonical deployment.environment.name resource identity.
+deploymentEnvironment: development
 # Render the Namespace object itself (default true). Set false when the
 # namespace is pre-provisioned out of band (e.g. GitOps-managed alongside
 # runner RBAC) — the chart then never touches namespace lifecycle, and a
@@ -153,3 +155,21 @@ kubectlTunnel:
     secretStoreKind: ClusterSecretStore
     # Vault path, e.g. inari/clusters/<cluster-id>/tunnel-client-secret.
     remotePath: ""
+
+# Optional tenant-local metrics scrape integration. No collector, central
+# export, or monitoring controller is installed by this chart.
+monitoring:
+  service:
+    enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+  networkPolicy:
+    enabled: false
+    # Both selectors must be non-empty when the policy is enabled.
+    namespaceSelector:
+      matchLabels: {}
+    podSelector:
+      matchLabels: {}
