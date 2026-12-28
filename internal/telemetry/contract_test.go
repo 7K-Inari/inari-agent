@@ -23,6 +23,17 @@ func TestCanonicalDeclaredAndActualSeriesBudgets(t *testing.T) {
 	if got := sumSeries(tunnelDeclared); got != 110 || got+512 != 622 || got+512 > 2000 {
 		t.Fatalf("tunnel declared budget = %d custom / %d reserved, want 110 / 622 within 2000", got, got+512)
 	}
+	// Hard maxima for the implemented observation methods, not a raw
+	// result/reason Cartesian product: success has reason=none, and command
+	// methods emit only their declared execute/redelivery/ACK combinations.
+	agentMaximum := sumSeries([]int{429, 33, 143, 11, 72, 156, 21, 196, 86, 140, 1, 20, 22})
+	if agentMaximum != 1330 || agentMaximum+512 != 1842 || agentMaximum+512 > 2000 {
+		t.Fatalf("agent producer-path maximum = %d custom / %d reserved, want 1330 / 1842", agentMaximum, agentMaximum+512)
+	}
+	tunnelMaximum := sumSeries([]int{2, 117, 72, 2, 22})
+	if tunnelMaximum != 215 || tunnelMaximum+512 != 727 || tunnelMaximum+512 > 2000 {
+		t.Fatalf("tunnel producer-path maximum = %d custom / %d reserved, want 215 / 727", tunnelMaximum, tunnelMaximum+512)
+	}
 
 	resource := telemetry.Resource{ServiceName: "inari-agent", ServiceVersion: "test", ServiceInstanceID: "pod-uid", DeploymentEnvironment: "ci"}
 	agentRegistry := prometheus.NewRegistry()
