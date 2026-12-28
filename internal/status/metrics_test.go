@@ -57,6 +57,28 @@ func TestCanonicalMetricContract(t *testing.T) {
 	}
 }
 
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	for _, kind := range []string{"capability", "status", "addon", "metadata", "other"} {
+		for _, result := range []string{"changed", "unchanged", "unmatched", "error"} {
+			metrics.Observe(kind, result)
+		}
+	}
+	metrics.Observe("raw-kind", "raw-result")
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, family := range families {
+		total += len(family.Metric)
+	}
+	if total != 20 {
+		t.Fatalf("status producer-path series = %d, want exactly 20", total)
+	}
+}
+
 func statusMetricWithLabels(family *dto.MetricFamily, want map[string]string) *dto.Metric {
 	if family == nil {
 		return nil

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -114,6 +115,70 @@ func metricWithLabels(family *dto.MetricFamily, want map[string]string) *dto.Met
 		}
 	}
 	return nil
+}
+
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	reasonErrors := []error{
+		nil,
+		connect.NewError(connect.CodeInvalidArgument, "raw invalid"),
+		connect.NewError(connect.CodeUnauthenticated, "raw unauthenticated"),
+		connect.NewError(connect.CodePermissionDenied, "raw permission"),
+		connect.NewError(connect.CodeNotFound, "raw not found"),
+		connect.NewError(connect.CodeAlreadyExists, "raw conflict"),
+		context.DeadlineExceeded,
+		connect.NewError(connect.CodeUnavailable, "raw unavailable"),
+		connect.NewError(connect.CodeInternal, "raw internal"),
+		context.Canceled,
+		errors.New("raw other"),
+	}
+	for _, err := range reasonErrors {
+		metrics.observeEstablish(time.Second, err)
+	}
+	for _, result := range []string{"success", "error"} {
+		for _, reason := range []string{"token_rotation", "recv_error", "send_error", "deadman", "handshake_error", "shutdown", "other"} {
+			metrics.observeReconnect(time.Second, result, reason)
+		}
+	}
+	for _, cause := range []string{"deadman", "recv_error", "send_error", "token_rotation", "handshake_error", "shutdown"} {
+		metrics.observeSession(cause, time.Second)
+	}
+	for _, queue := range []string{"send", "events"} {
+		for _, result := range []string{"completed", "timeout", "shutdown"} {
+			metrics.observeQueueBlocked(queue, result, time.Second)
+		}
+	}
+	for _, result := range []string{"success", "error"} {
+		for _, reason := range []string{"expiry", "rotation", "revoked", "unavailable", "other"} {
+			metrics.observeToken(time.Second, result, reason)
+		}
+	}
+	for _, kind := range []string{"incremental", "full", "resync", "status", "capability", "other"} {
+		metrics.ObserveSync(kind, time.Now().Add(-time.Second), nil)
+		metrics.ObserveSync(kind, time.Now().Add(-time.Second), errors.New("raw sync failure"))
+	}
+	// Unknown and oversized inputs must collapse into existing bounded series.
+	metrics.observeReconnect(time.Second, "unexpected", "raw-connection-identity")
+	metrics.observeSession("raw-session-identity", time.Second)
+	metrics.observeQueueBlocked("raw-queue", "unexpected", time.Second)
+	metrics.observeToken(time.Second, "unexpected", "raw-token")
+	metrics.ObserveSync("raw-sync-kind", time.Now().Add(-time.Second), nil)
+
+	families := gatheredFamilies(t, registry)
+	total := 0
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			series := 1
+			if metric.Histogram != nil {
+				series = len(metric.Histogram.Bucket) + 3
+			}
+			total += series
+		}
+	}
+	if total != 754 {
+		t.Fatalf("stream producer-path series = %d, want exactly 754", total)
+	}
 }
 
 func TestCurrentStateReflectsChannelsAndConnection(t *testing.T) {

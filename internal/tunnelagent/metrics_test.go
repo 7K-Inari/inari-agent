@@ -119,6 +119,48 @@ func TestHandlerMetricsSuccessFailureAndConcurrentReset(t *testing.T) {
 	}
 }
 
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	metrics.setSessionConnected(true)
+	metrics.setSessionConnected(false)
+	metrics.setActiveConnections(0)
+	reasons := []string{"none", "byte_cap_exceeded", "no_tunnel", "max_lifetime", "shutdown", "recv_error", "send_error", "other"}
+	metrics.observeOpen(time.Second, "none", nil)
+	for _, reason := range reasons {
+		metrics.observeOpen(time.Second, reason, errors.New("raw open failure"))
+	}
+	for _, reason := range []string{"max_lifetime", "byte_cap_exceeded", "shutdown", "recv_error", "send_error", "other"} {
+		metrics.observeClose(time.Second, reason)
+	}
+	metrics.observeBytes("upstream", 1)
+	metrics.observeBytes("downstream", 1)
+	for _, reason := range reasons {
+		metrics.observeError(reason)
+	}
+	// Invalid values must not create identity-bearing or additional series.
+	metrics.observeOpen(time.Second, "raw-connection-identity", errors.New("raw open failure"))
+	metrics.observeClose(time.Second, "raw-connection-identity")
+	metrics.observeError("raw-connection-identity")
+	metrics.observeBytes("raw-direction", 1)
+	metrics.observeBytes("upstream", -1)
+
+	families := gatheredTunnelFamilies(t, registry)
+	total := 0
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			series := 1
+			if metric.Histogram != nil {
+				series = len(metric.Histogram.Bucket) + 3
+			}
+			total += series
+		}
+	}
+	if total != 215 {
+		t.Fatalf("tunnel producer-path series = %d, want exactly 215", total)
+	}
+}
+
 func TestConnectionLifetimeStartsAfterSuccessfulOpen(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	metrics := NewMetrics(prometheus.Registerer(registry))

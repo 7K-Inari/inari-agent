@@ -78,6 +78,48 @@ func TestCanonicalMetricContract(t *testing.T) {
 	}
 }
 
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	for _, result := range []agentv1.CommandResult{
+		agentv1.CommandResult_COMMAND_RESULT_APPLIED,
+		agentv1.CommandResult_COMMAND_RESULT_ACCEPTED,
+		agentv1.CommandResult_COMMAND_RESULT_FAILED,
+	} {
+		ack := &agentv1.CommandAck{Result: result}
+		metrics.ObserveExecute(time.Second, ack, nil)
+		metrics.ObserveRedelivery(ack)
+	}
+	metrics.ObserveExecute(time.Second, nil, errors.New("raw execute failure"))
+	metrics.ObserveRedelivery(nil)
+	for _, ackType := range []agentv1.EventType{
+		agentv1.EventType_EVENT_TYPE_COMMAND_ACK,
+		agentv1.EventType_EVENT_TYPE_COMMAND_NACK,
+		agentv1.EventType_EVENT_TYPE_UNSPECIFIED,
+	} {
+		metrics.ObserveAck(time.Second, ackType, nil)
+	}
+	metrics.ObserveAck(time.Second, agentv1.EventType_EVENT_TYPE_COMMAND_ACK, errors.New("raw ACK failure"))
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			series := 1
+			if metric.Histogram != nil {
+				series = len(metric.Histogram.Bucket) + 3
+			}
+			total += series
+		}
+	}
+	if total != 86 {
+		t.Fatalf("command producer-path series = %d, want exactly 86", total)
+	}
+}
+
 func commandMetricWithLabels(family *dto.MetricFamily, want map[string]string) *dto.Metric {
 	if family == nil {
 		return nil

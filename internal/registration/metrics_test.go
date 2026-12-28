@@ -2,9 +2,12 @@ package registration
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"connectrpc.com/connect/v2"
 	agentv1 "github.com/7K-Inari/inari-api/gen/go/inari/agent/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -67,5 +70,47 @@ func TestCanonicalMetricContract(t *testing.T) {
 	buckets := duration.Metric[0].Histogram.Bucket
 	if len(buckets) != 10 || buckets[0].GetUpperBound() != 0.5 || buckets[len(buckets)-1].GetUpperBound() != 600 {
 		t.Fatalf("wrong sync buckets: %v", buckets)
+	}
+}
+
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	reasonErrors := []error{
+		nil,
+		connect.NewError(connect.CodeInvalidArgument, "raw invalid"),
+		connect.NewError(connect.CodeUnauthenticated, "raw unauthenticated"),
+		connect.NewError(connect.CodePermissionDenied, "raw permission"),
+		connect.NewError(connect.CodeNotFound, "raw not found"),
+		connect.NewError(connect.CodeAlreadyExists, "raw conflict"),
+		context.DeadlineExceeded,
+		connect.NewError(connect.CodeUnavailable, "raw unavailable"),
+		connect.NewError(connect.CodeInternal, "raw internal"),
+		context.Canceled,
+		errors.New("raw other"),
+	}
+	for _, operation := range []string{"register", "redeem", "other"} {
+		for _, err := range reasonErrors {
+			metrics.Observe(operation, time.Second, err)
+		}
+	}
+	metrics.Observe("raw-operation", time.Second, errors.New("raw error"))
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			series := 1
+			if metric.Histogram != nil {
+				series = len(metric.Histogram.Bucket) + 3
+			}
+			total += series
+		}
+	}
+	if total != 462 {
+		t.Fatalf("registration producer-path series = %d, want exactly 462", total)
 	}
 }

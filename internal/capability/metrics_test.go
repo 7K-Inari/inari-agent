@@ -79,6 +79,28 @@ func TestCanonicalMetricContract(t *testing.T) {
 	}
 }
 
+func TestProducerPathSeriesMaximum(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	metrics.observeChunk("incremental", 1, 1024)
+	metrics.observeChunk("full", 64, 65536)
+	metrics.observeChunk("raw-sync", 1, 1)
+	families := gatheredCapabilityFamilies(t, registry)
+	total := 0
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			series := 1
+			if metric.Histogram != nil {
+				series = len(metric.Histogram.Bucket) + 3
+			}
+			total += series
+		}
+	}
+	if total != 22 {
+		t.Fatalf("capability producer-path series = %d, want exactly 22", total)
+	}
+}
+
 func TestIncrementalSyncObservedWhenCoalescingIsCanceled(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	watcher := &fakeWatcher{source: SourceCRD, ch: make(chan *agentv1.Capability, 1)}
