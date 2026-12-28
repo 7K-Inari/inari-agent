@@ -84,11 +84,12 @@ func (s *OAuth2TokenSource) SetRefreshReason(reason string) {
 	s.refreshReason.Store(reason)
 }
 
-func (s *OAuth2TokenSource) currentRefreshReason() string {
-	if reason, ok := s.refreshReason.Load().(string); ok {
-		return reason
+func (s *OAuth2TokenSource) takeRefreshReason() string {
+	reason, _ := s.refreshReason.Swap("expiry").(string)
+	if reason == "" {
+		return "expiry"
 	}
-	return "expiry"
+	return reason
 }
 
 type observedOAuthTokenSource struct {
@@ -98,8 +99,9 @@ type observedOAuthTokenSource struct {
 
 func (s *observedOAuthTokenSource) Token() (*oauth2.Token, error) {
 	start := time.Now()
+	reason := s.owner.takeRefreshReason()
 	token, err := s.delegate.Token()
-	result, reason := "success", s.owner.currentRefreshReason()
+	result := "success"
 	if err != nil {
 		result, reason = "error", tokenFailureReason(err)
 	}

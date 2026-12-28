@@ -119,6 +119,50 @@ func TestHandlerMetricsSuccessFailureAndConcurrentReset(t *testing.T) {
 	}
 }
 
+func TestConnectionLifetimeStartsAfterSuccessfulOpen(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	openEntered := make(chan struct{})
+	releaseOpen := make(chan struct{})
+	messages := &capture{}
+	handler := NewHandler(&stubDoer{t: t, respond: func(*tunnelv2.TunnelOpen, io.Reader) (*Result, error) {
+		close(openEntered)
+		<-releaseOpen
+		return &Result{Status: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}}, metrics)
+	handler.SetSend(messages.send)
+	handler.Handle(openMsg("timed-connection"))
+	<-openEntered
+
+	handler.mu.Lock()
+	connection := handler.conns["timed-connection"]
+	connection.created = connection.created.Add(-time.Hour)
+	handler.mu.Unlock()
+	close(releaseOpen)
+	messages.waitFor(t, func(message *tunnelv2.TunnelMessage) bool { return message.GetClose() != nil }, "normal close")
+	waitForNoConnections(t, handler)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		families := gatheredTunnelFamilies(t, registry)
+		open := tunnelMetricWithLabels(families["inari_tunnel_connection_open_duration_seconds"], map[string]string{"result": "success", "reason": "none"})
+		lifetime := tunnelMetricWithLabels(families["inari_tunnel_connection_duration_seconds"], map[string]string{"close_reason": "other"})
+		if open != nil && lifetime != nil {
+			if open.Histogram.GetSampleSum() < 3500 {
+				t.Fatalf("open duration = %v, want the injected one-hour open delay", open.Histogram.GetSampleSum())
+			}
+			if lifetime.Histogram.GetSampleSum() >= open.Histogram.GetSampleSum()/2 {
+				t.Fatalf("lifetime = %v includes open duration %v", lifetime.Histogram.GetSampleSum(), open.Histogram.GetSampleSum())
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for open and lifetime observations")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func waitForNoConnections(t *testing.T, handler *Handler) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

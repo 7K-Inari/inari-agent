@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/oauth2"
 
 	"github.com/7K-Inari/inari-agent/internal/telemetry"
 )
@@ -91,6 +92,32 @@ func TestOAuth2TokenMetricsCountOneConcurrentNetworkFetch(t *testing.T) {
 	metric := metricWithLabels(events, map[string]string{"result": "success", "reason": "expiry"})
 	if metric == nil || metric.Counter.GetValue() != 1 || len(events.Metric) != 1 {
 		t.Fatalf("token events = %v, want exactly one expiry fetch and no cache-hit samples", events)
+	}
+}
+
+func TestOAuth2TokenMetricsConsumePlannedRotationReason(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	metrics := NewMetrics(prometheus.Registerer(registry))
+	owner := &OAuth2TokenSource{Metrics: metrics}
+	source := &observedOAuthTokenSource{
+		delegate: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token", Expiry: time.Now().Add(time.Hour)}),
+		owner:    owner,
+	}
+	owner.SetRefreshReason("rotation")
+	if _, err := source.Token(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Token(); err != nil {
+		t.Fatal(err)
+	}
+
+	families := gatheredFamilies(t, registry)
+	events := families["inari_agent_token_refresh_events_total"]
+	for reason, want := range map[string]float64{"rotation": 1, "expiry": 1} {
+		metric := metricWithLabels(events, map[string]string{"result": "success", "reason": reason})
+		if metric == nil || metric.Counter.GetValue() != want {
+			t.Errorf("%s refresh events = %v, want %v", reason, metric, want)
+		}
 	}
 }
 

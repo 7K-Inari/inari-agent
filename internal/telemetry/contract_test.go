@@ -26,9 +26,9 @@ func TestCanonicalDeclaredAndActualSeriesBudgets(t *testing.T) {
 	// Hard maxima for the implemented observation methods, not a raw
 	// result/reason Cartesian product: success has reason=none, and command
 	// methods emit only their declared execute/redelivery/ACK combinations.
-	agentMaximum := sumSeries([]int{429, 33, 143, 11, 72, 156, 21, 196, 86, 140, 1, 20, 22})
-	if agentMaximum != 1330 || agentMaximum+512 != 1842 || agentMaximum+512 > 2000 {
-		t.Fatalf("agent producer-path maximum = %d custom / %d reserved, want 1330 / 1842", agentMaximum, agentMaximum+512)
+	agentMaximum := sumSeries([]int{429, 33, 143, 11, 86, 156, 21, 196, 86, 140, 1, 20, 22})
+	if agentMaximum != 1344 || agentMaximum+512 != 1856 || agentMaximum+512 > 2000 {
+		t.Fatalf("agent producer-path maximum = %d custom / %d reserved, want 1344 / 1856", agentMaximum, agentMaximum+512)
 	}
 	tunnelMaximum := sumSeries([]int{2, 117, 72, 2, 22})
 	if tunnelMaximum != 215 || tunnelMaximum+512 != 727 || tunnelMaximum+512 > 2000 {

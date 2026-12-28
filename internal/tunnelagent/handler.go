@@ -50,13 +50,14 @@ type Handler struct {
 }
 
 type connState struct {
-	id      string
-	cancel  context.CancelFunc
-	in      chan *tunnelv2.TunnelFrame
-	done    chan struct{}
-	bytes   atomic.Int64
-	created time.Time
-	opened  bool
+	id       string
+	cancel   context.CancelFunc
+	in       chan *tunnelv2.TunnelFrame
+	done     chan struct{}
+	bytes    atomic.Int64
+	created  time.Time
+	opened   bool
+	openedAt time.Time
 
 	reasonMu    sync.Mutex
 	closeReason string
@@ -169,9 +170,8 @@ func (h *Handler) openConn(id string, open *tunnelv2.TunnelOpen) {
 		return
 	}
 	h.conns[id] = cs
-	active := len(h.conns)
+	h.metrics.setActiveConnections(len(h.conns))
 	h.mu.Unlock()
-	h.metrics.setActiveConnections(active)
 	go h.runConn(ctx, cs, open)
 }
 
@@ -219,9 +219,8 @@ func (h *Handler) unregister(cs *connState) {
 	if h.conns[cs.id] == cs {
 		delete(h.conns, cs.id)
 	}
-	active := len(h.conns)
+	h.metrics.setActiveConnections(len(h.conns))
 	h.mu.Unlock()
-	h.metrics.setActiveConnections(active)
 	close(cs.done)
 }
 
@@ -231,7 +230,7 @@ func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.Tun
 	defer func() {
 		h.unregister(cs)
 		if cs.opened {
-			h.metrics.observeClose(time.Since(cs.created), cs.terminalCloseReason())
+			h.metrics.observeClose(time.Since(cs.openedAt), cs.terminalCloseReason())
 		}
 	}()
 	defer cs.cancel()
@@ -268,7 +267,8 @@ func (h *Handler) runConn(ctx context.Context, cs *connState, open *tunnelv2.Tun
 		return
 	}
 	cs.opened = true
-	h.metrics.observeOpen(time.Since(cs.created), "none", nil)
+	cs.openedAt = time.Now()
+	h.metrics.observeOpen(cs.openedAt.Sub(cs.created), "none", nil)
 	defer func() { _ = res.Body.Close() }()
 	// Unblock a socket read on the upgraded/raw body when the connection
 	// is torn down (hub close, byte cap, lifetime, stream reset): ctx

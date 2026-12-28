@@ -172,6 +172,7 @@ func (a *Aggregator) Run(ctx context.Context) error {
 					break drain
 				case <-ctx.Done():
 					timer.Stop()
+					a.SyncMetrics.ObserveSync("incremental", syncStarted, ctx.Err())
 					return nil
 				}
 			}

@@ -79,6 +79,43 @@ func TestCanonicalMetricContract(t *testing.T) {
 	}
 }
 
+func TestIncrementalSyncObservedWhenCoalescingIsCanceled(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	watcher := &fakeWatcher{source: SourceCRD, ch: make(chan *agentv1.Capability, 1)}
+	aggregator := NewAggregator("tenant-1", "cluster-1", &fakeStreamClient{}, []Watcher{watcher})
+	aggregator.BatchWindow = time.Hour
+	aggregator.SyncMetrics = stream.NewMetrics(prometheus.Registerer(registry))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- aggregator.Run(ctx) }()
+	capability := &agentv1.Capability{Kind: agentv1.CapabilityKind_CAPABILITY_KIND_CRD, Name: "widgets.example.io"}
+	watcher.ch <- capability
+	deadline := time.Now().Add(2 * time.Second)
+	for aggregator.Checksum() == StateChecksum(nil) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if aggregator.Checksum() == StateChecksum(nil) {
+		t.Fatal("aggregator did not accept the incremental capability")
+	}
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("aggregator did not stop after cancellation")
+	}
+
+	families := gatheredCapabilityFamilies(t, registry)
+	syncFamily := families["inari_agent_sync_duration_seconds"]
+	metric := capabilityMetricWithLabels(syncFamily, map[string]string{"sync_kind": "incremental", "result": "error", "scope": "agent"})
+	if metric == nil || metric.Histogram.GetSampleCount() != 1 || len(syncFamily.Metric) != 1 {
+		t.Fatalf("canceled incremental sync = %v, want exactly one error observation", syncFamily)
+	}
+}
+
 func gatheredCapabilityFamilies(t *testing.T, registry *prometheus.Registry) map[string]*dto.MetricFamily {
 	t.Helper()
 	families, err := registry.Gather()
