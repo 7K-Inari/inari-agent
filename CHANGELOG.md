@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/7K-Inari/inari-agent/compare/v0.7.2...v0.8.0) (2026-12-28)
+
+
+### Features
+
+* **chart:** add opt-in tenant-local metrics scraping ([f5afbea](https://github.com/7K-Inari/inari-agent/commit/f5afbea45ab6980aacb5b61d1c4195fcd23a8806))
+* **metrics:** add agent command sync and status telemetry ([c2d6edc](https://github.com/7K-Inari/inari-agent/commit/c2d6edc07c30d7705a07b85af6c8e723f7b3da67))
+* **metrics:** add resource identity and registration instruments ([673f669](https://github.com/7K-Inari/inari-agent/commit/673f669d439fea26d873903f6e0b59d8fd188ddf))
+* **metrics:** add tenant-local agent and tunnel telemetry ([6739361](https://github.com/7K-Inari/inari-agent/commit/67393616788d012e3b01b13df76275f61824bcd4))
+* **metrics:** expose tenant-local tunnel telemetry ([c52ee9c](https://github.com/7K-Inari/inari-agent/commit/c52ee9c81e109a6dd3772953178999da698555de))
+* **metrics:** instrument agent stream token and queues ([0807c77](https://github.com/7K-Inari/inari-agent/commit/0807c77c5d375acc7b9c9a2a7bf0ad862a9205f9))
+
 ## [0.7.2](https://github.com/7K-Inari/inari-agent/compare/v0.7.1...v0.7.2) (2026-12-23)
 
 
