@@ -173,4 +173,3 @@ monitoring:
       matchLabels: {}
     podSelector:
       matchLabels: {}
-
